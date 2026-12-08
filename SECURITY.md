@@ -117,7 +117,11 @@ own. It takes one token and then stops. Pair on a network you trust.
 Pairing uses the SDK's "community" mode. It keeps the exchange private from someone merely
 listening, but it does not prove to the handheld that it is talking to your phone: someone
 within Bluetooth range, actively interfering during the minute you pair, could intercept
-it. Pair somewhere you trust.
+it. Pair somewhere you trust. Whoever pairs also names the servers the handheld then sends
+its tokens to. The handheld takes only Muse's own (`https://api.muse.ai`,
+`https://hatch-api.meta.ai` and `hatch.metaaivm.com`, as the SDK does): a pairing that names
+another is refused before any token is sent, and a saved pairing that names another is used
+with Muse's default in its place.
 
 ## A profile paired with a Hermes Agent
 
