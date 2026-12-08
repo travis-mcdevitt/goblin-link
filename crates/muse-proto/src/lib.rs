@@ -19,7 +19,7 @@
 //! * [`transport`] — [`transport::NoiseTransport`], which ties the ciphers,
 //!   framing and envelopes together into a multiplexed request/response
 //!   transport.
-//! * [`control`] — the length-prefixed JSON messages of the `/link-control`
+//! * [`control`] — the length-prefixed JSON messages of the control
 //!   stream ([`control::encode_message`], [`control::MessageDecoder`]).
 //! * [`ble`] — the GATT chunk framing used during pairing.
 //! * [`wire`] — the shared protobuf-style field codec the envelopes use.

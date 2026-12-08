@@ -1,7 +1,7 @@
 //! Length-prefixed JSON control messages (port of `encode_message` and
 //! `MessageDecoder` from `link_client.py`).
 //!
-//! The `/link-control` stream carries JSON objects, each prefixed with its
+//! The control stream (`POST /api/gadget/control`) carries JSON objects, each prefixed with its
 //! byte length as a little-endian `u32`. [`encode_message`] serialises a value
 //! as compact JSON (CPython `json.dumps(separators=(",", ":"))` output, with
 //! `ensure_ascii`) and prepends the prefix. [`MessageDecoder`] buffers inbound
