@@ -367,9 +367,9 @@ pub(super) fn layout(
             word.lead_space + word.width
         };
         // A word that does not fit after what is on the line starts the next one. Laid
-        // out as ever, one wider than a whole line stays where it is and runs over; shown
-        // as written, it too starts a line, so that the space before it is where the line
-        // was carried over and nowhere else, and it is broken from there.
+        // out as ever, one wider than a whole line (a link, a path) stays where it is and
+        // is broken from there; shown as written, it too starts a line, so that the space
+        // before it is where the line was carried over and nowhere else.
         if !line_first && !trailing && pen + need > wrap && (word.width <= wrap || style.verbatim) {
             // wrap before this word
             finish_line(
@@ -399,14 +399,14 @@ pub(super) fn layout(
             pen += word.lead_space;
         }
         line_first = false;
-        let broken = style.verbatim && pen + word.width > wrap;
+        let broken = pen + word.width > wrap && (style.verbatim || word.width > wrap);
         for (at, (g, adv)) in word.glyphs.iter().zip(&word.advances).enumerate() {
             // A word too wide for what is left of the line goes on where the line ends.
             // (A line always takes one glyph, however narrow it is.)
             if broken && pen > 0.0 && pen + adv > wrap {
                 // Before its first glyph that is a line holding only the word's
                 // indentation, which the reader cannot tell from an empty one.
-                out.lost |= at == 0;
+                out.lost |= style.verbatim && at == 0;
                 finish_line(
                     &mut out,
                     &mut line_start,
@@ -599,11 +599,21 @@ mod tests {
     }
 
     #[test]
-    fn single_long_word_does_not_loop() {
+    fn a_word_wider_than_a_line_is_broken_to_fit() {
         let mut ts = test_text();
-        let spans = [Span::normal("supercalifragilisticexpialidocious")];
-        let l = ts.layout(&spans, TextStyle::new(24.0), Some(40.0));
-        assert_eq!(l.lines.len(), 1);
+        let word = "https://example.com/a/very/long/path/that/goes/on";
+        let text = format!("see {word} now");
+        let l = ts.layout(&[Span::normal(&text)], TextStyle::new(24.0), Some(120.0));
+        assert!(l.lines.len() >= 3, "{} lines", l.lines.len());
+        for line in &l.lines {
+            assert!(line.width <= 120.0, "line {} too wide", line.width);
+        }
+        // Every glyph is still there, and nothing is said to be lost.
+        assert_eq!(l.glyphs.len(), text.chars().filter(|c| *c != ' ').count());
+        assert!(!l.lost);
+        // A wrap narrower than one glyph still ends.
+        let narrow = ts.layout(&[Span::normal(word)], TextStyle::new(24.0), Some(1.0));
+        assert_eq!(narrow.lines.len(), word.chars().count());
     }
 
     #[test]

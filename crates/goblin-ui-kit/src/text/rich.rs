@@ -229,12 +229,17 @@ fn emphasis(s: &str, i: usize) -> Option<(&str, usize)> {
     if m == b'_' && i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
         return None;
     }
+    // `*` only opens after a space or an opening mark, so `src/*.rs` and `2*3*4` are left
+    // alone.
+    if m == b'*' && i > 0 && !(b[i - 1].is_ascii_whitespace() || b"([{\"'".contains(&b[i - 1])) {
+        return None;
+    }
     let mut j = i + 1;
     while j < b.len() {
         if b[j] == m && !b[j - 1].is_ascii_whitespace() {
             let after = b.get(j + 1).copied();
             let boundary = after.map_or(true, |c| !c.is_ascii_alphanumeric() && c != m);
-            if m == b'*' || boundary {
+            if boundary {
                 return Some((&s[i + 1..j], j + 1));
             }
         }
@@ -314,7 +319,8 @@ pub fn parse_inline(s: &str) -> Vec<Run> {
         }
         // Link [label](url).
         if b[i] == b'[' {
-            if let Some(close) = s[i..].find("](") {
+            // The first `]` has to be the label's end: `[1] see [docs](url)` links only `docs`.
+            if let Some(close) = s[i..].find(']').filter(|c| s[i + c..].starts_with("](")) {
                 let after = i + close + 2;
                 if let Some(paren) = s[after..].find(')') {
                     push_text(&mut text, &mut runs);
@@ -738,6 +744,10 @@ mod tests {
         assert_eq!(text("an *italic* word"), "an italic word");
         assert_eq!(text("an _italic_ word"), "an italic word");
         assert_eq!(text("a_snake_case_name stays"), "a_snake_case_name stays");
+        assert_eq!(text("src/*.rs and lib/*.rs"), "src/*.rs and lib/*.rs");
+        assert_eq!(text("*.rs and *.toml"), "*.rs and *.toml");
+        assert_eq!(text("2*3*4 = 24"), "2*3*4 = 24");
+        assert_eq!(text("(*really*) *so*."), "(really) so.");
         assert_eq!(text("2 * 3 * 4"), "2 * 3 * 4");
         assert_eq!(text("**bold** stays bold"), "bold stays bold");
     }
@@ -777,6 +787,16 @@ mod tests {
         let runs = parse_inline("see https://muse.ai/x now");
         let link = runs.iter().find(|r| r.style == SpanStyle::Link).unwrap();
         assert_eq!(link.text, "https://muse.ai/x");
+    }
+
+    #[test]
+    fn a_link_label_is_the_brackets_next_to_its_url() {
+        let runs = parse_inline("[1] see [docs](https://muse.ai/d) now");
+        let links: Vec<_> = runs.iter().filter(|r| r.style == SpanStyle::Link).collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].text, "docs");
+        assert_eq!(links[0].href.as_deref(), Some("https://muse.ai/d"));
+        assert_eq!(runs[0].text, "[1] see ");
     }
 
     #[test]
