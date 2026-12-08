@@ -1,4 +1,4 @@
-//! "Pip", the gadget's original mascot avatar.
+//! "Pip", Goblin Link's original mascot avatar.
 //!
 //! Pip is a friendly rounded pebble with a single soft spark-tuft on top — deliberately unlike
 //! Meta's Muse avatar (a cloaked figure), and drawn entirely from the canvas primitives so it

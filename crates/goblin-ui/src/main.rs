@@ -368,7 +368,7 @@ fn run_sdl(opts: Options) -> Result<(), String> {
             };
             for action in actions {
                 match action {
-                    Action::Quit => return restore_and_exit(),
+                    Action::Quit => return Ok(()),
                     Action::Down(b) => {
                         let iev = input.press(b, t);
                         app.handle(iev, &mut ui);
@@ -384,7 +384,7 @@ fn run_sdl(opts: Options) -> Result<(), String> {
         if let Some(script) = script.as_mut() {
             for cmd in script.poll() {
                 match cmd {
-                    script_input::Scripted::Quit => return restore_and_exit(),
+                    script_input::Scripted::Quit => return Ok(()),
                     script_input::Scripted::Tap(b) => {
                         let iev = input.press(b, t);
                         app.handle(iev, &mut ui);
@@ -409,7 +409,7 @@ fn run_sdl(opts: Options) -> Result<(), String> {
 
         app.tick(&mut ui, t);
         if app.quit {
-            return restore_and_exit();
+            return Ok(());
         }
 
         if app.needs_redraw() || app.is_animating() {
@@ -735,12 +735,6 @@ fn key_button(k: sdl2::keyboard::Keycode) -> Option<Button> {
         K::Space => Button::Start,
         _ => return None,
     })
-}
-
-/// The shell owns only the display and gamepad; it never pauses or resumes the launcher. That is
-/// the deploy script's job (tools/run-device.sh), so a clean exit here just drops the window.
-fn restore_and_exit() -> Result<(), String> {
-    Ok(())
 }
 
 /// `--gpu-bench`: what the device's SDL renderer is and how fast it does the things a

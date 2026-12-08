@@ -115,9 +115,6 @@ impl KeyboardState {
     }
 }
 
-/// Renders the on-screen keyboard.
-pub struct Keyboard;
-
 impl Painter<'_> {
     /// Height the keyboard needs: the draft line plus four rows of keys.
     pub fn keyboard_height(&self) -> f32 {

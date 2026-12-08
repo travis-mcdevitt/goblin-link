@@ -6,20 +6,6 @@ use crate::color::Color;
 use crate::geom::Rect;
 use crate::icons::Icon;
 
-/// Voice overlay model (voice note, dictation preview or the listening half of a call).
-pub struct VoiceOverlay<'t> {
-    /// Title, e.g. "Voice note" or "Dictation".
-    pub title: &'t str,
-    /// Elapsed time text, e.g. "0:03".
-    pub timer: &'t str,
-    /// Live mic level 0..1.
-    pub level: f32,
-    /// Optional transcript preview (dictation).
-    pub transcript: &'t str,
-    /// Hint shown at the bottom (e.g. "Release F1 to send · hold B to cancel").
-    pub hint: &'t str,
-}
-
 /// A confirmation dialog model.
 pub struct ConfirmDialog<'t> {
     /// Title.

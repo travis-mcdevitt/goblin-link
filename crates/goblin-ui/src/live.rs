@@ -30,7 +30,7 @@ const RETRY_MS: u64 = 2000;
 const HISTORY_LIMIT: u32 = 60;
 /// The setting behind voice-to-voice.
 const SPEAK_REPLIES: &str = "voice.speak_replies";
-/// How often Status's storage and temperature are refreshed.
+/// How often the Device page's storage and temperature are refreshed.
 const HEALTH_MS: u64 = 60_000;
 /// Cap on replies/events handled per frame, so a burst cannot stall rendering.
 const MAX_PER_PUMP: usize = 256;
@@ -51,7 +51,7 @@ enum Pending {
     /// Messages older than those shown, for the named chat.
     Older(String),
     Notices,
-    /// `platform.health` (storage and temperature for Status).
+    /// `platform.health` (storage and temperature for the Device page).
     Health,
     /// `commands.consent.get` / `.set`; both answer with the full toggles.
     Consent,
@@ -217,7 +217,6 @@ pub struct LiveProvider {
     call_end: Option<String>,
     connect_error: Option<String>,
     dirty: bool,
-    // M3 content is not served in SDK mode; these stay empty.
 }
 
 impl LiveProvider {

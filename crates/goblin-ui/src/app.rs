@@ -38,7 +38,6 @@ impl Screen {
 enum Overlay {
     None,
     Voice {
-        dictation: bool,
         level: f32,
         start_ms: u64,
     },
@@ -369,7 +368,6 @@ pub struct App {
     clock_text: String,
     /// The current animation clock.
     now_ms: u64,
-    /// Whether an animation is currently running (keeps the loop awake).
     /// The screen key rendered last frame, so focus memory only restores on screen entry.
     last_key: Option<u64>,
 }
@@ -511,13 +509,7 @@ impl App {
 
     /// Whether the voice-note recorder overlay is open.
     pub fn recording_voice(&self) -> bool {
-        matches!(
-            self.overlay,
-            Overlay::Voice {
-                dictation: false,
-                ..
-            }
-        )
+        matches!(self.overlay, Overlay::Voice { .. })
     }
 
     /// Decodes pictures on a worker thread instead of while drawing (the app does; the
@@ -1086,7 +1078,6 @@ impl App {
             }
             if ev.held(button) {
                 self.overlay = Overlay::Voice {
-                    dictation: false,
                     level: 0.0,
                     start_ms: self.talk_start_ms,
                 };
@@ -1555,19 +1546,10 @@ impl App {
 
     fn handle_overlay(&mut self, ev: InputEvent, ui: &mut Ui) {
         match self.overlay {
-            Overlay::Voice { dictation, .. } => {
-                let is_note = !dictation;
+            Overlay::Voice { .. } => {
                 // Note releases are handled by the button that opened the microphone.
                 if ev.just_pressed(Button::B) {
-                    if is_note {
-                        let _ = self.data.ptt_stop(true);
-                    }
-                    self.overlay = Overlay::None;
-                    ui.mascot.set_state(goblin_ui_kit::MascotState::Idle);
-                    return;
-                }
-                if dictation && ev.just_pressed(Button::A) {
-                    self.composer.push_str("dictated text ");
+                    let _ = self.data.ptt_stop(true);
                     self.overlay = Overlay::None;
                     ui.mascot.set_state(goblin_ui_kit::MascotState::Idle);
                 }
@@ -2641,7 +2623,6 @@ impl App {
             "recording" => {
                 self.autoscroll_bottom(Screen::Chat.key());
                 self.overlay = Overlay::Voice {
-                    dictation: false,
                     level: 0.6,
                     start_ms: 0,
                 };
@@ -2655,7 +2636,6 @@ impl App {
                     54_000
                 };
                 self.overlay = Overlay::Voice {
-                    dictation: false,
                     level: 0.6,
                     start_ms: 0,
                 };
@@ -2667,7 +2647,6 @@ impl App {
             }
             "voice" => {
                 self.overlay = Overlay::Voice {
-                    dictation: false,
                     level: 0.6,
                     start_ms: 0,
                 };
@@ -3923,7 +3902,6 @@ fn avatar_id(a: AvatarSize) -> &'static str {
     }
 }
 
-/// The profile sheet: the profile, what it is, and what can be done with it.
 /// A card of buttons and what each does: the controls sheet.
 fn draw_button_list(p: &mut Painter, bounds: Rect, title: &str, rows: &[(Button, String, bool)]) {
     let m = p.m();
@@ -4310,7 +4288,6 @@ fn draw_choices(p: &mut Painter, bounds: Rect, title: &str, rows: &[&str], focus
     }
 }
 
-/// Pairing: what to do in the Muse app, the name to choose there, and how far it has got.
 /// The step before pairing for a profile with no SDK token: a code to scan that opens a
 /// page on this handheld, where the token is pasted.
 fn draw_token_step(p: &mut Painter, bounds: Rect, view: &crate::data::PairingView) {

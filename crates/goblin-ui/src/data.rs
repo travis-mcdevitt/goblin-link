@@ -1,5 +1,5 @@
-//! The data the UI renders, behind a [`DataProvider`] trait so the real IPC client can replace
-//! the mock later. The mock implements navigable Chat (with a simulated streaming reply), side
+//! The data the UI renders, behind a [`DataProvider`] trait: the live client (`live.rs`) on a
+//! handheld, the mock here for a window on a PC and for tests. The mock implements navigable Chat (with a simulated streaming reply), side
 //! chats, notifications and device status.
 
 use std::collections::HashMap;
@@ -333,7 +333,7 @@ pub trait DataProvider {
                 .unwrap_or("Side chat")
         })
     }
-    /// Side chats the gadget knows about.
+    /// Side chats the daemon knows about.
     fn side_chats(&self) -> &[SideChat];
     /// Whether the daemon holds notices the owner has not been shown. (A notice is what
     /// lights the handheld's LED while the app is closed; with it open they count as seen.)

@@ -524,13 +524,6 @@ impl Painter<'_> {
         w
     }
 
-    /// Draws a single controller button keycap centred in `rect`.
-    pub fn glyph(&mut self, button: Button, rect: Rect) {
-        let h = rect.w.min(rect.h);
-        let w = self.keycap_width(button, h);
-        self.keycap(button, rect.cx() - w * 0.5, rect.cy(), h);
-    }
-
     /// Draws a chip (quick reply / filter). Returns its rect.
     pub fn chip(&mut self, rect: Rect, label: &str, selected: bool, focused: bool) -> Rect {
         let r = rect.h * 0.5;
@@ -958,12 +951,6 @@ impl Hints {
         &self.items
     }
 }
-
-/// Marker type so screen code can name chips; chips are drawn via [`Painter::chip`].
-pub struct Chip;
-
-/// Alias for the hint-bar model used in screen code.
-pub type HintBar = Hints;
 
 #[cfg(test)]
 mod tests {

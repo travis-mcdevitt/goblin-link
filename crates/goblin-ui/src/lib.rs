@@ -34,7 +34,7 @@ pub fn render_screen(
         return None;
     }
     let mut canvas = Canvas::new(w, h);
-    // Three frames, as the device settles: the first measures the content and picks the initial
+    // A few frames, as the device settles: the first measures the content and picks the initial
     // focus, the second scrolls a pinned chat to its end, the third draws the result.
     // Time moves between them, so eased motion (scrolling, the focus ring) has settled.
     for i in 0..4u64 {

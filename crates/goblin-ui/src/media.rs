@@ -142,13 +142,6 @@ impl PictureCache {
         entry.0.as_ref()
     }
 
-    /// Forgets a path (its file changed, e.g. a poster arrived).
-    pub fn forget(&mut self, path: &str) {
-        self.pictures.remove(path);
-        self.loading.remove(path);
-        self.sizes.remove(path);
-    }
-
     /// The picture's width and height, from its PNG header (no decoding).
     pub fn size(&mut self, path: &str) -> Option<(u32, u32)> {
         if let Some(known) = self.sizes.get(path) {

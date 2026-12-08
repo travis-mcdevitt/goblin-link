@@ -92,7 +92,7 @@ impl RunAs {
     }
 }
 
-/// The real uid, the first `Uid:` field of `/proc/self/status`.
+/// The real uid.
 pub(crate) fn current_uid() -> u32 {
     // SAFETY: getuid takes no arguments, only reads kernel state and cannot fail.
     unsafe { libc::getuid() }
