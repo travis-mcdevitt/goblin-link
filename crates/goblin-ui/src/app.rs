@@ -1259,8 +1259,12 @@ impl App {
                 // In Settings, left and right change the focused row's value.
                 if self.active() == Screen::Settings && matches!(dir, Button::Left | Button::Right)
                 {
-                    if let Some(id) = ui.focus.current() {
-                        self.adjust_setting(id, if dir == Button::Left { -1 } else { 1 });
+                    // One change for one press: a held button would flip a switch back and
+                    // forth and leave it wherever it was when let go.
+                    if ev.just_pressed(dir) {
+                        if let Some(id) = ui.focus.current() {
+                            self.adjust_setting(id, if dir == Button::Left { -1 } else { 1 });
+                        }
                     }
                     return;
                 }
@@ -3073,6 +3077,8 @@ impl App {
                             self.now_ms.saturating_sub(start_ms) + self.voice_demo_ms,
                             u64::from(self.data.note_cap_s()) * 1000,
                             level,
+                            // In the chat a note is on R1, as the composer says.
+                            self.talk_button.unwrap_or(Button::R1),
                         )),
                         _ => None,
                     },
@@ -3174,6 +3180,8 @@ impl App {
                         self.now_ms.saturating_sub(*start_ms) + self.voice_demo_ms,
                         u64::from(self.data.note_cap_s()) * 1000,
                         *level,
+                        // Away from the chat only F1 talks.
+                        self.talk_button.unwrap_or(Button::F1),
                     );
                 }
             }

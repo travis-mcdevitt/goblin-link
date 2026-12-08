@@ -1563,3 +1563,28 @@ fn the_steps_fit_every_screen() {
         assert!(r.h <= m.body * 1.3 * 4.0 + m.pad * 2.0 + 1.0, "{at}");
     }
 }
+
+/// Holding Left or Right on a switch changes it once, not once per repeat.
+#[test]
+fn a_held_direction_changes_a_setting_once() {
+    let mut ui = Ui::new().unwrap();
+    let mut app = App::new(Theme::new(Mode::Light, 2.0));
+    assert!(app.force_screen("settings-access"));
+    render_once(&mut app, &mut ui, 1000);
+    render_once(&mut app, &mut ui, 1000);
+    // The first row is "Read files".
+    let before = app.data.consent().file_read;
+    app.handle(press(Button::Right), &mut ui);
+    assert_eq!(app.data.consent().file_read, !before);
+    for _ in 0..3 {
+        app.handle(
+            InputEvent {
+                button: Button::Right,
+                phase: Phase::Repeat,
+            },
+            &mut ui,
+        );
+    }
+    assert_eq!(app.data.consent().file_read, !before, "repeats do nothing");
+    assert!(app.in_settings());
+}

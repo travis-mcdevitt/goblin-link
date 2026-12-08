@@ -364,6 +364,13 @@ impl LiveProvider {
             self.call_end = Some("lost the Goblin Link service".into());
         }
         self.pending.clear();
+        // A message still on its way out will not be answered for now. If the daemon did
+        // take it, the history read after reconnecting puts the real row in its place.
+        for (row, turn) in self.rows.iter().zip(self.turns.iter_mut()) {
+            if row.id.starts_with("local:") && turn.status == TurnStatus::Sending {
+                turn.status = TurnStatus::Failed;
+            }
+        }
         self.older_loading = false;
         self.open_turns.clear();
         self.device.link = LinkState::Error;
@@ -713,7 +720,10 @@ impl LiveProvider {
                         }
                     }
                     Err(_) => {
+                        // Nothing is being recorded: close the recorder and say so, whether
+                        // the button is still down or was let go already.
                         self.ptt_release = None;
+                        self.note_failed = true;
                         self.device.last_error = format!("Microphone: {err_text}");
                     }
                 }
@@ -2387,5 +2397,56 @@ mod tests {
         ));
         assert!(!p.switching_profile);
         assert_eq!(p.profile, "first");
+    }
+
+    /// The daemon refuses to open the microphone: the recorder closes, and no note is sent
+    /// when the button is let go.
+    #[test]
+    fn a_refused_microphone_ends_the_note() {
+        let refuse = |p: &mut LiveProvider| {
+            p.pending.insert(1, Pending::PttStart);
+            p.on_response(Response::failure(
+                1,
+                goblin_ipc::IpcError::new(goblin_ipc::ErrorCode::Busy, "no microphone"),
+            ));
+        };
+        let mut p = LiveProvider::new("/nonexistent");
+        p.ptt_starting = true;
+        refuse(&mut p);
+        assert!(p.take_note_end(), "still held");
+        assert!(p.ptt_note.is_none() && !p.ptt_starting);
+
+        let mut p = LiveProvider::new("/nonexistent");
+        p.ptt_starting = true;
+        p.ptt_stop(false).unwrap();
+        refuse(&mut p);
+        assert!(p.take_note_end(), "let go before the answer");
+        assert!(p.ptt_release.is_none());
+    }
+
+    /// A message on its way out when the daemon goes is not left looking sent-in-progress:
+    /// the chat would seem busy for good.
+    #[test]
+    fn losing_the_daemon_fails_a_message_still_sending() {
+        let mut p = LiveProvider::new("/nonexistent");
+        p.push_row(
+            "local:1".into(),
+            Turn {
+                from_user: true,
+                body: "hello".into(),
+                status: TurnStatus::Sending,
+                media: Vec::new(),
+                at: 0,
+                reaction: None,
+            },
+        );
+        assert!(p.agent_busy());
+        p.drop_client("gone");
+        assert!(!p.agent_busy());
+        assert_eq!(p.main_chat()[0].status, TurnStatus::Failed);
+        // The daemon had taken it after all: its row replaces the failed one.
+        p.upsert(&msg("u1", Role::User, "hello", MessageState::Sent));
+        assert_eq!(p.main_chat().len(), 1);
+        assert_eq!(p.main_chat()[0].status, TurnStatus::Done);
     }
 }
