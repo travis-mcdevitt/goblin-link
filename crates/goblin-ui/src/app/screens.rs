@@ -57,7 +57,6 @@ pub mod setting_id {
     pub const CHAT_THEME: u64 = 22;
     /// Avatar size.
     pub const AVATAR: u64 = 23;
-    /// Ask Muse to change its avatar (opens the chat with a draft).
     /// Reduce motion.
     pub const REDUCE_MOTION: u64 = 14;
     /// Speak replies to voice notes.
@@ -68,7 +67,6 @@ pub mod setting_id {
     pub const LIGHTS: u64 = 25;
     /// Vibrate on replies.
     pub const VIBRATE: u64 = 26;
-    /// Keep connected.
     /// Connect when the handheld starts.
     pub const AUTOSTART: u64 = 28;
     /// How far the file commands reach.
@@ -344,7 +342,6 @@ pub fn chat(
     let composer_h = strip_h + card_h;
     // The transcript runs to the top of the screen; the floating header (tabs, avatar, status)
     // is drawn over it, so content starts below `top_inset`.
-    let header_h = 0.0;
     let transcript = Rect::new(body.x, body.y, body.w, (body.h - composer_h).max(0.0));
 
     let clip = begin(p, transcript);
@@ -501,7 +498,7 @@ pub fn chat(
                     tile.h.to_bits(),
                 ));
                 p.sprite(tile_key, tile, false, |p, r| {
-                    media_tile(p, pics, item, r, false);
+                    media_tile(p, pics, item, r);
                     0.0
                 });
                 if p.ui.focus.is_focused(id) {
@@ -834,7 +831,7 @@ pub fn chat(
 
     // The caller clamps scroll against the whole body, but only `transcript` scrolls; add the
     // reserved composer strip so the last message can scroll fully into view.
-    let content_h = (content_bottom - transcript.y).max(transcript.h) + composer_h + header_h;
+    let content_h = (content_bottom - transcript.y).max(transcript.h) + composer_h;
     (content_h, steps_shown)
 }
 
@@ -915,8 +912,9 @@ fn turn_key(turn: &crate::data::Turn, layout: u64) -> u64 {
     h.finish()
 }
 
-/// Focus ids of media tiles in the chat start here, in the order the media appear.
-pub const MEDIA_FOCUS_BASE: u64 = 3000;
+/// Focus ids of media tiles in the chat start here, in the order the media appear. Above
+/// every Settings row id, so a row focused there is never taken for a tile.
+pub const MEDIA_FOCUS_BASE: u64 = 1_000_000;
 
 /// One picture or clip as a rounded tile: the picture when it is on the device, a quiet
 /// placeholder until then, and a play mark for video.
@@ -925,7 +923,6 @@ pub fn media_tile(
     pics: &mut crate::media::PictureCache,
     item: &crate::media::Media,
     tile: Rect,
-    focused: bool,
 ) {
     let m = p.m();
     let radius = m.radius_card;
@@ -956,12 +953,8 @@ pub fn media_tile(
         let disc = Rect::new(tile.cx() - d * 0.5, tile.cy() - d * 0.5, d, d);
         p.icon_centered(Icon::ChevronRight, d * 0.7, disc, Color::WHITE);
     }
-    if focused {
-        p.focus_ring(tile, radius);
-    }
 }
 
-/// Settings root.
 /// What a profile's row says about it.
 pub fn profile_state(p: &crate::data::ProfileEntry) -> &'static str {
     use crate::data::AgentKind::{Hermes, Muse};

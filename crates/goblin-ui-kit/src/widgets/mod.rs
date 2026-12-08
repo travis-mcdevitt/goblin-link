@@ -14,11 +14,10 @@ mod overlay;
 
 pub use chat::{AgentPanel, Bubble, TurnStatus, DOT_STEP_MS};
 pub use controls::{
-    CallControls, Chip, Header, Hint, HintBar, Hints, LinkState, ListRow, RowKind, SettingRow,
-    TabItem,
+    CallControls, Header, Hint, Hints, LinkState, ListRow, RowKind, SettingRow, TabItem,
 };
-pub use keyboard::{KeyAction, Keyboard, KeyboardLayer, KeyboardState};
-pub use overlay::{ConfirmDialog, Toast, ToastKind, VoiceOverlay};
+pub use keyboard::{KeyAction, KeyboardLayer, KeyboardState};
+pub use overlay::{ConfirmDialog, Toast, ToastKind};
 
 use crate::canvas::Canvas;
 use crate::color::Color;
@@ -463,15 +462,6 @@ impl<'a> Painter<'a> {
             Rect::new(x0, y, x1 - x0, self.theme.metrics.hairline),
             self.theme.pal.divider,
         );
-    }
-
-    /// A surface card with the standard radius and a faint border.
-    pub fn card(&mut self, rect: Rect) {
-        let m = self.theme.metrics;
-        self.canvas
-            .fill_rrect(rect, m.radius_card, self.theme.pal.surface);
-        self.canvas
-            .stroke_rrect(rect, m.radius_card, m.hairline, self.theme.pal.divider);
     }
 
     /// Draws a pill-shaped button. Registers focus when `id` is given and draws the ring when

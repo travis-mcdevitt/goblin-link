@@ -82,7 +82,7 @@ impl Button {
 pub enum Phase {
     /// The button went down.
     Press,
-    /// The button came up; `held` is the total time it was down.
+    /// The button came up.
     Release {
         /// Whether the press lasted past the hold threshold.
         was_hold: bool,
@@ -348,11 +348,6 @@ impl InputMap {
             None
         }
     }
-
-    /// True when hint glyphs should use the Nintendo A/B/X/Y positions.
-    pub fn nintendo_layout(&self) -> bool {
-        self.layout.eq_ignore_ascii_case("nintendo")
-    }
 }
 
 #[cfg(test)]
@@ -370,7 +365,6 @@ mod tests {
         assert_eq!(m.button(10), Some(Button::F2));
         assert_eq!(m.button(99), None);
         assert_eq!(m.axis(2), Some(Button::L2));
-        assert!(m.nintendo_layout());
     }
 
     #[test]
