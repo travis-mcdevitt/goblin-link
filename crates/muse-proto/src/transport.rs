@@ -37,6 +37,7 @@ pub fn service_from_name(name: &str) -> Result<ServiceType, TransportError> {
         "sentinel" => Ok(ServiceType::Sentinel),
         "vault" => Ok(ServiceType::Vault),
         "authd" => Ok(ServiceType::Authd),
+        "gadget" => Ok(ServiceType::Gadget),
         _ => Err(TransportError::UnknownService(name.to_owned())),
     }
 }

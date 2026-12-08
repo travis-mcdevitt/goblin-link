@@ -177,7 +177,7 @@ pub enum TransportError {
     /// The server sent a request frame, which the client never accepts.
     #[error("NoiseTransport: unexpected request frame from server")]
     UnexpectedRequest,
-    /// A service name that is not `daemon`, `sentinel`, `vault` or `authd`.
+    /// A service name that is not `daemon`, `sentinel`, `vault`, `authd` or `gadget`.
     #[error("unknown noise service: {0}")]
     UnknownService(String),
     /// The stream id counter reached `i64::MAX`.

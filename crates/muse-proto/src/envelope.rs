@@ -32,6 +32,9 @@ pub enum ServiceType {
     Vault = 2,
     /// `3`.
     Authd = 3,
+    /// The VM's Gadget API (`6`), the surface meant for device credentials: the control
+    /// stream is opened there.
+    Gadget = 6,
 }
 
 impl ServiceType {
@@ -41,6 +44,7 @@ impl ServiceType {
             1 => Ok(Self::Sentinel),
             2 => Ok(Self::Vault),
             3 => Ok(Self::Authd),
+            6 => Ok(Self::Gadget),
             _ => Err(WireError::UnknownServiceType),
         }
     }

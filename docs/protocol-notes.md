@@ -150,8 +150,9 @@ shared across all frames of that one message.
 
 ## 5. Control messages (`control.rs`)
 
-The `/link-control` stream (opened as a `start_stream_request("POST",
-"/link-control")` whose body chunks carry these messages) speaks
+The control stream (opened as a `start_stream_request("POST",
+"/api/gadget/control")` on the VM's Gadget API, service `gadget`, whose body chunks
+carry these messages on that same service) speaks
 length-prefixed JSON: a little-endian `u32` byte length, then compact JSON.
 
 - `encode_message(&serde_json::Value)` → prefix + compact JSON, reproducing
