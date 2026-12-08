@@ -10,7 +10,28 @@ use muse_link::{api, LinkError, LinkSession, Outcome, SessionConfig};
 
 use crate::daemon::{DaemonRunner, DaemonState};
 
-const DEFAULT_NOISE_HOST: &str = "hatch.metaaivm.com";
+/// The Muse API base and the Noise host for a saved pairing. A saved server that is not one
+/// of Muse's (`muse_link::hosts`: a pairing file from before that check, or one changed by
+/// hand) is not sent the tokens: the default is used in its place.
+fn servers(pairing: &goblin_store::profiles::Pairing) -> (String, String) {
+    use muse_link::hosts;
+    let mut api = pairing.api_url_v2.as_deref().unwrap_or("");
+    if !hosts::api_allowed(api) {
+        log::warn!("the saved Muse API server is not one of Muse's; using the default");
+        api = "";
+    }
+    let mut noise = pairing.noise_host.as_deref().unwrap_or("");
+    if !hosts::noise_allowed(noise) {
+        log::warn!("the saved Noise host is not Muse's; using the default");
+        noise = "";
+    }
+    let noise = if noise.is_empty() {
+        hosts::NOISE_HOST
+    } else {
+        noise
+    };
+    (api::api_root(api), noise.to_owned())
+}
 const BACKOFF_BASE_S: f64 = 2.0;
 const BACKOFF_MAX_S: f64 = 60.0;
 pub(crate) const AUTH_BACKOFF_MIN_S: f64 = 15.0;
@@ -181,7 +202,7 @@ pub async fn run(state: Arc<DaemonState>) {
             }
         };
 
-        let api_root = api::api_root(pairing.api_url_v2.as_deref().unwrap_or(""));
+        let (api_root, noise_host) = servers(&pairing);
         let access = pairing.access_token.expose().to_owned();
         let vms = match api::fetch_vms(&access, &api_root).await {
             Ok(v) => v,
@@ -217,10 +238,7 @@ pub async fn run(state: Arc<DaemonState>) {
         state.set_vm(Some(vm.vm_name.clone()), token_age(&pairing));
 
         let config = SessionConfig::new(
-            pairing
-                .noise_host
-                .clone()
-                .unwrap_or_else(|| DEFAULT_NOISE_HOST.into()),
+            noise_host,
             if vm.vm_id.is_empty() {
                 vm.vm_name.clone()
             } else {
@@ -373,7 +391,7 @@ async fn maybe_refresh(
         return Some(pairing);
     }
     let identity = profile.identity().ok()?;
-    let api_root = api::api_root(pairing.api_url_v2.as_deref().unwrap_or(""));
+    let (api_root, _) = servers(&pairing);
     let sdk_token = profile.sdk_token().ok().flatten();
     let sdk = sdk_token.as_ref().map(|t| t.expose());
     match api::refresh_device_token(
@@ -423,6 +441,27 @@ pub(crate) async fn sleep_or_stop(state: &Arc<DaemonState>, seconds: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_server_that_is_not_muses_is_not_used() {
+        use goblin_store::profiles::{Pairing, Secret};
+        let mut pairing = Pairing::new(Secret::new("a"), Secret::new("r"), 0);
+        let muse = (
+            "https://api.muse.ai".to_owned(),
+            "hatch.metaaivm.com".to_owned(),
+        );
+        // Nothing saved is the default.
+        assert_eq!(servers(&pairing), muse);
+        pairing.api_url_v2 = Some("https://api.muse.ai".into());
+        pairing.noise_host = Some("hatch.metaaivm.com".into());
+        assert_eq!(servers(&pairing), muse);
+        // Each is judged by itself, and the tokens go to Muse or nowhere.
+        pairing.api_url_v2 = Some("https://api.muse.ai.evil.example".into());
+        assert_eq!(servers(&pairing), muse);
+        pairing.api_url_v2 = None;
+        pairing.noise_host = Some("evil.example".into());
+        assert_eq!(servers(&pairing), muse);
+    }
 
     #[test]
     fn backoff_grows_then_caps_and_resets() {

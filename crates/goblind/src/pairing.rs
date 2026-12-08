@@ -132,15 +132,14 @@ async fn radio(state: &Arc<DaemonState>, args: Vec<String>) -> Result<(), String
 
 /// Checks the device token with the Muse API and builds the record to save.
 async fn verify(credentials: &Credentials, sdk_hint: Option<String>) -> Result<Pairing, ()> {
-    let https = |url: &str| {
-        if url.starts_with("https://") {
-            url.to_owned()
-        } else {
-            String::new()
-        }
-    };
-    let api_url = https(&credentials.api_url);
-    let api_url_v2 = https(&credentials.api_url_v2);
+    // Before the token goes anywhere: whoever is on the other end of the Bluetooth pairing
+    // names the servers it is sent to.
+    if !known_servers(credentials) {
+        log::warn!("pairing refused: it names a server that is not Muse's");
+        return Err(());
+    }
+    let api_url = credentials.api_url.clone();
+    let api_url_v2 = credentials.api_url_v2.clone();
     let root = muse_link::api::api_root(&api_url_v2);
     match muse_link::api::fetch_vms(&credentials.access_token, &root).await {
         Ok(vms) if !vms.is_empty() => {}
@@ -168,6 +167,14 @@ async fn verify(credentials: &Credentials, sdk_hint: Option<String>) -> Result<P
     pairing.noise_host = Some(credentials.noise_host.clone());
     pairing.sdk_token_hint = sdk_hint;
     Ok(pairing)
+}
+
+/// Whether every server the credentials name is one of Muse's (`muse_link::hosts`).
+fn known_servers(credentials: &Credentials) -> bool {
+    use muse_link::hosts::{api_allowed, noise_allowed};
+    api_allowed(&credentials.api_url)
+        && api_allowed(&credentials.api_url_v2)
+        && noise_allowed(&credentials.noise_host)
 }
 
 /// The file an owner leaves on the card to give a profile its SDK token.
@@ -620,5 +627,40 @@ mod drop_tests {
         take_dropped_sdk_token(&profile, Some(&homes)).unwrap();
         assert!(!file.exists());
         assert!(profile.sdk_token().unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    fn named(api_url: &str, api_url_v2: &str, noise_host: &str) -> Credentials {
+        Credentials {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            username: "u".into(),
+            api_url: api_url.into(),
+            api_url_v2: api_url_v2.into(),
+            noise_host: noise_host.into(),
+        }
+    }
+
+    #[test]
+    fn a_pairing_that_names_another_server_is_refused() {
+        assert!(known_servers(&named("", "", "")));
+        assert!(known_servers(&named(
+            "https://hatch-api.meta.ai",
+            "https://api.muse.ai",
+            "hatch.metaaivm.com"
+        )));
+        // Any one of the three is enough to refuse.
+        assert!(!known_servers(&named("https://evil.example", "", "")));
+        assert!(!known_servers(&named(
+            "",
+            "https://api.muse.ai.evil.example",
+            ""
+        )));
+        assert!(!known_servers(&named("", "http://api.muse.ai", "")));
+        assert!(!known_servers(&named("", "", "evil.example")));
     }
 }

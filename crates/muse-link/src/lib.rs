@@ -19,6 +19,7 @@
 pub mod api;
 pub mod choices;
 pub mod error;
+pub mod hosts;
 mod http;
 pub mod session;
 pub mod tls;
