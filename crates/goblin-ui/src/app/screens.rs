@@ -324,8 +324,9 @@ pub fn chat(
     // The request waiting in this chat, with the answers it offers here, and its card.
     request: Option<(&goblin_ipc::types::RequestView, &CardLayout)>,
     top_inset: f32,
-    // The voice note being recorded: how long it has run and may run (ms), and its level.
-    recorder: Option<(u64, u64, f32)>,
+    // The voice note being recorded: how long it has run and may run (ms), its level, and
+    // the button held for it.
+    recorder: Option<(u64, u64, f32, Button)>,
     appear: Option<(usize, f32)>,
     pics: &mut crate::media::PictureCache,
     // What the agent is doing, when its steps are shown (see `Painter::steps_bubble`).
@@ -562,8 +563,8 @@ pub fn chat(
             (LinkState::NotPaired, _) => ("Not paired", "Menu: Settings → Profiles"),
             (LinkState::Reconnecting, false) => ("Reconnecting to Muse…", ""),
             (LinkState::Reconnecting, true) => ("Reconnecting to Hermes…", ""),
-            (_, false) => ("Can't reach Muse", "See Status"),
-            (_, true) => ("Can't reach Hermes", "See Status"),
+            (_, false) => ("Can't reach Muse", "Menu: Settings → Device"),
+            (_, true) => ("Can't reach Hermes", "Menu: Settings → Device"),
         };
         let h = m.row * 1.25;
         let r = Rect::new(transcript.x + pad, y, content_w, h);
@@ -652,7 +653,7 @@ pub fn chat(
         );
     }
 
-    if let (false, Some((elapsed_ms, cap_ms, level))) = (keyboard_open, recorder) {
+    if let (false, Some((elapsed_ms, cap_ms, level, button))) = (keyboard_open, recorder) {
         // Recording a voice note: the composer is the recorder (no reply choices meanwhile).
         let strip = Rect::new(body.x, transcript.bottom(), body.w, composer_h);
         let (_, composer_row) = strip.inset(pad, pad * 0.5).split_top(m.row * 0.9);
@@ -662,7 +663,7 @@ pub fn chat(
             composer_row.w,
             m.row,
         );
-        p.recorder_bar(bar, elapsed_ms, cap_ms, level);
+        p.recorder_bar(bar, elapsed_ms, cap_ms, level, button);
     } else if !keyboard_open {
         if let Some((item, fit)) = request {
             let (head, facts) = (&item.heading, &item.facts);
@@ -1187,7 +1188,7 @@ pub fn settings(
             (
                 id::CONSENT[3],
                 SettingRow::toggle("Commands you added", snap.consent.drop_ins)
-                    .with_detail("Command files you put on the card. None are built in"),
+                    .with_detail("Command files you put on the handheld. None are built in"),
             ),
             (
                 id::CONSENT[0],
