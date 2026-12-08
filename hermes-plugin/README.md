@@ -37,6 +37,26 @@ platforms:
 `GOBLIN_LINK_AGENT_NAME` (default "Hermes", see below) are optional.
 The port must be reachable from the handheld, and should not be reachable from the internet.
 
+## Update
+
+```sh
+hermes plugins update goblin-link
+```
+
+and restart the gateway. That takes the plugin as it is on `main`, which may be ahead of the
+handheld's latest release. Keep the two close: a plugin and a handheld that speak different
+versions of the protocol refuse each other, and each says so.
+
+To run the plugin from the commit a release was built from (its release notes name the
+commit), install it with that commit:
+
+```sh
+hermes plugins install https://github.com/travis-mcdevitt/goblin-link.git#hermes-plugin --force --ref <40-character commit SHA>
+```
+
+Hermes then keeps it at that commit: `update` refuses, and the same command with a newer
+commit moves it. The same command without `--ref` goes back to following `main`.
+
 ## Pair a handheld
 
 Send Hermes `/goblinlink pair` in a private chat (it refuses in a group, and from a handheld). It answers with a link that works once, for ten
