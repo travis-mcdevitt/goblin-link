@@ -41,6 +41,9 @@ class ProcessingOutcome(enum.Enum):
 
 
 class BasePlatformAdapter:
+    async def on_processing_start(self, event):
+        pass
+
     async def on_processing_complete(self, event, outcome):
         pass
 
@@ -494,6 +497,119 @@ class BusyCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([(f["type"], f["text"]) for f in self.socket.sent[before:]], [("notice", "Tidied.")])
             await self.adapter.on_processing_complete(self.handled[-1], ProcessingOutcome.SUCCESS)
             self.assertEqual(self.said(turn_id), ["turn.accepted", "turn.done"])
+
+    def free(self):
+        """The chat with no turn under way here, whatever Hermes is still doing in it."""
+        del self.handheld.turns["main"]
+        self.adapter.store = types.SimpleNamespace(devices=lambda: {})
+        self.adapter.build_source = lambda **how: how
+        self.adapter._offer_commands = lambda handheld: None
+
+        async def holds_back(event):
+            # A busy Hermes queues the message as its own and returns.
+            event._gateway_accepted = True
+
+        self.hermes = holds_back
+
+    @staticmethod
+    def copy(event):
+        """What Hermes runs of a message it held back: not the event it was given."""
+        return types.SimpleNamespace(message_id=event.message_id, text=event.text)
+
+    def test_hermes_is_asked_to_tell_of_messages_it_held_back(self):
+        # Hermes tells only a platform with a start method of its own.
+        self.assertIsNot(self.module.GoblinLinkAdapter.on_processing_start, BasePlatformAdapter.on_processing_start)
+
+    async def test_a_message_hermes_held_back_ends_when_hermes_has_run_it(self):
+        self.free()
+        await self.turn("t2", text="and tidy up")
+        held = self.copy(self.handled[0])
+        await self.adapter.on_processing_start(held)
+        await self.adapter.send("dev-1:main", "Tidied.", reply_to=held.message_id, metadata={"notify": True})
+        self.assertEqual(self.said("t2"), ["turn.accepted", "message"])
+        await self.adapter.on_processing_complete(held, ProcessingOutcome.SUCCESS)
+        self.assertEqual(self.said("t2"), ["turn.accepted", "message", "turn.done"])
+        self.assertNotIn("main", self.handheld.turns)
+        # The end of some other message ends nothing.
+        await self.turn("t3", text="and again")
+        other = types.SimpleNamespace(message_id="u-other")
+        await self.adapter.on_processing_complete(other, ProcessingOutcome.SUCCESS)
+        self.assertEqual(self.said("t3"), ["turn.accepted"])
+
+    async def test_what_hermes_says_before_it_starts_on_a_held_message_is_not_its_reply(self):
+        self.free()
+        await self.turn("t2", text="and tidy up")
+        # Hermes is still on something else in this chat: its steps are not this turn's, and its
+        # answer is a notice.
+        before = len(self.socket.sent)
+        await self.adapter.send("dev-1:main", "a step", reply_to="u-other")
+        await self.adapter.send("dev-1:main", "The other answer.", reply_to="u-other", metadata={"notify": True})
+        self.assertEqual([(f["type"], f["text"]) for f in self.socket.sent[before:]], [("notice", "The other answer.")])
+        self.assertNotIn("turn", self.socket.sent[-1])
+        # Once Hermes starts on it, what it says in the chat is this turn's, whatever it replies to.
+        await self.adapter.on_processing_start(self.copy(self.handled[0]))
+        await self.adapter.send("dev-1:main", "Tidied.", reply_to="u-other", metadata={"notify": True})
+        self.assertEqual((self.socket.sent[-1]["type"], self.socket.sent[-1]["turn"]), ("message", "t2"))
+
+    async def test_a_reply_to_a_held_message_is_its_own_without_a_word_of_starting(self):
+        self.free()
+        await self.turn("t2", text="and tidy up")
+        await self.says(self.handled[0], "Tidied.")
+        self.assertEqual(self.said("t2"), ["turn.accepted", "message"])
+
+    async def test_text_a_hermes_that_queues_all_it_runs_did_not_mark_is_over(self):
+        self.free()
+
+        async def uses_up(event):
+            event._gateway_accepted = False
+
+        self.hermes = uses_up
+        # A Hermes that holds text back unmarked runs it later: the turn stays open.
+        await self.turn("t2", text="yes")
+        self.assertEqual(self.said("t2"), ["turn.accepted"])
+        del self.handheld.turns["main"]
+        # One that marks whatever it queues has used this up or dropped it.
+        self.adapter._shared_runtime_owns_input = lambda event: True
+        await self.turn("t3", text="yes")
+        self.assertEqual(self.said("t3"), ["turn.accepted", "turn.done"])
+        self.assertNotIn("main", self.handheld.turns)
+
+    async def test_a_held_message_a_stop_or_new_clears_is_cancelled(self):
+        self.free()
+        await self.turn("t2", text="and tidy up")
+        # A command that clears nothing leaves it waiting.
+        await self.turn("t3", text="/status")
+        self.assertEqual(self.said("t2"), ["turn.accepted"])
+        # Hermes drops what it held back on /new, and says nothing of a turn it never started.
+        await self.turn("t4", text="/new")
+        self.assertEqual(self.said("t4"), ["turn.accepted", "turn.done"])
+        self.assertEqual(self.said("t2"), ["turn.accepted", "turn.failed"])
+        self.assertEqual(self.frames("turn.failed")[-1]["reason"], "cancelled")
+        self.assertNotIn("main", self.handheld.turns)
+        # So does the owner stopping it, which is a /stop to Hermes.
+        await self.turn("t5", text="and again")
+        await self.adapter._on_frame(self.handheld, {"type": "turn.cancel", "id": "t5"})
+        self.assertEqual(self.handled[-1].text, "/stop")
+        self.assertEqual(self.said("t5"), ["turn.accepted", "turn.failed"])
+        # A /stop Hermes could not take cleared nothing: the turn waits on.
+        await self.turn("t6", text="once more")
+
+        async def breaks(event):
+            raise RuntimeError("no")
+
+        self.hermes = breaks
+        await self.adapter._on_frame(self.handheld, {"type": "turn.cancel", "id": "t6"})
+        self.assertEqual(self.said("t6"), ["turn.accepted"])
+
+    async def test_a_turn_hermes_started_on_is_ended_by_hermes_alone(self):
+        self.free()
+        await self.turn("t2", text="tidy up")
+        await self.adapter.on_processing_start(self.handled[0])
+        # Hermes stops it and says so itself; until then it is open.
+        await self.turn("t3", text="/stop")
+        self.assertEqual(self.said("t2"), ["turn.accepted"])
+        await self.adapter.on_processing_complete(self.handled[0], ProcessingOutcome.CANCELLED)
+        self.assertEqual(self.said("t2"), ["turn.accepted", "turn.failed"])
 
     async def test_a_handheld_that_goes_leaves_its_commands_to_hermes(self):
         release = asyncio.Event()

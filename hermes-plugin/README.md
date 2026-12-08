@@ -150,5 +150,8 @@ of questions with Hermes stood in for. `python hermes-plugin/tests/test_frames.p
 adapter's server on 127.0.0.1 and sends it frames over 256 KiB before and after hello (it
 needs `websockets` and `cryptography`; its docstring shows how to run it under each supported
 websockets). `python hermes-plugin/tests/test_manifest.py` checks
-that `plugin.yaml` lists every tool the plugin registers and every variable it reads. `hermes plugins doctor hermes-plugin` checks the
+that `plugin.yaml` lists every tool the plugin registers and every variable it reads.
+`HERMES_AGENT=/path/to/hermes-agent python hermes-plugin/tests/test_hermes_contract.py`, run with
+that Hermes's own Python, checks what the adapter counts on in Hermes against the real thing
+(skipped without `HERMES_AGENT`). `hermes plugins doctor hermes-plugin` checks the
 plugin against the installed Hermes.
