@@ -136,7 +136,12 @@ sent it again; unpairing the profile removes it.
 before it answers (a tool it is running, a preview of the answer) comes as `status` text, one
 line; an empty `text` means only that it is still working. The handheld follows a turn until
 `turn.done` or `turn.failed`, however long it takes, and sends `turn.cancel` only when the
-owner stops the reply. A voice note is accepted at once
+owner stops the reply. A message sent while Hermes is still busy in the chat (it finishes
+up after a reply, or runs a turn the handheld does not follow) is a turn that waits: what
+Hermes says in the chat before it starts on it is not that turn's (an answer comes as a
+`notice`), it ends with `turn.failed` and the reason `cancelled` when a `/stop`, `/new` or
+`/reset` clears it first, and with `turn.done` when Hermes used the text up without making
+a turn of it. A voice note is accepted at once
 and transcribed afterwards: what Hermes heard comes as a `status` with `"heard": true`, and a
 note it could not understand ends the turn with `turn.failed`. A slash command (as Hermes
 reads it) that Hermes does not take as a turn of its own ends with `turn.done` once Hermes

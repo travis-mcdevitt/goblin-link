@@ -52,6 +52,8 @@ TOOL_GRACE_S = 5
 MAX_REPLY_CHARS = 48_000
 # Commands sent while Hermes replied whose turns are over, kept to tell what Hermes says late.
 MAX_COMMANDS_KEPT = 32
+# Commands with which Hermes stops the reply under way and drops what it held back for after it.
+CLEARING = frozenset({"stop", "new", "reset"})
 
 # Commands that make no sense from a handheld, left out of the list it is sent, whichever
 # kind they are: /start, /topic, /sethome and /platform are a messaging platform's plumbing
@@ -388,7 +390,10 @@ class GoblinLinkAdapter(BasePlatformAdapter):
             return
         chat_id = f"{handheld.device_id}:{chat}"
         message_id = f"u-{uuid.uuid4().hex[:16]}"
-        state = {"id": turn_id, "chat": chat, "chat_id": chat_id, "progress": set(), "quiet": False}
+        # Waiting until Hermes says it started on it: a busy Hermes holds a message back, and
+        # what it says in the chat before then belongs to something else (see send).
+        state = {"id": turn_id, "chat": chat, "chat_id": chat_id, "progress": set(), "quiet": False,
+                 "message_id": message_id, "waiting": True}
         handheld.turns[chat] = state
         # Accepted now: understanding a voice note takes longer than a handheld waits for this.
         await handheld.send({"type": "turn.accepted", "id": turn_id, "message_id": message_id})
@@ -451,16 +456,32 @@ class GoblinLinkAdapter(BasePlatformAdapter):
         # was answered at once (Hermes may still be finishing the turn before, which this
         # adapter already saw end), or handed on as a turn this adapter does not follow (a
         # /queue's prompt). Its turn is over when Hermes returns, as one sent while Hermes
-        # replied, and what comes under it later is a notice. Only a command: Hermes holds
-        # plain text back unmarked in queue mode and runs it later, but never a command.
+        # replied, and what comes under it later is a notice.
         said = getattr(event, "text", None)  # after Hermes's own rewrite, if any
         taken = getattr(event, "_gateway_accepted", True)  # unknown on an older Hermes
         command = (said if isinstance(said, str) else text).lstrip().startswith("/")
-        if command and taken is not True and handheld.turns.get(state["chat"]) is state:
+        if taken is True or handheld.turns.get(state["chat"]) is not state:
+            return
+        if command:
             del handheld.turns[state["chat"]]
             handheld.commanding[message_id] = [state["id"], True]
             await self._end_command(handheld, message_id)
             self._offer_commands(handheld)
+        elif self._queues_what_it_takes(event):
+            # Plain text Hermes did not mark. A Hermes that queues every message it will run
+            # marks each one, so this one it used up or dropped while busy (an answer to its
+            # question, a full queue) and no turn will end it. An older Hermes holds text back
+            # unmarked and runs it later, so there the turn stays open.
+            del handheld.turns[state["chat"]]
+            await handheld.send({"type": "turn.done", "turn": state["id"]})
+            self._offer_commands(handheld)
+
+    def _queues_what_it_takes(self, event: MessageEvent) -> bool:
+        owns = getattr(self, "_shared_runtime_owns_input", None)
+        try:
+            return callable(owns) and owns(event) is True
+        except Exception:
+            return False
 
     async def _answer(self, handheld: Handheld, turn_id: str, prompt_id: str, wav: bytes) -> None:
         """A voice note that answers a clarifying question: what is heard in it is the
@@ -584,6 +605,17 @@ class GoblinLinkAdapter(BasePlatformAdapter):
             logger.warning("Goblin Link: %s was not taken: %s", command, type(exc).__name__)
         finally:
             state["quiet"] = False
+        await self._end_cleared(handheld, state["chat"], command)
+
+    async def _end_cleared(self, handheld: Handheld, chat: str, command: str) -> None:
+        """After a command that clears what Hermes held back: a turn here that Hermes never
+        started on was dropped with it, and Hermes says nothing of a turn it never started."""
+        state = handheld.turns.get(chat)
+        if _slash_name(command) not in CLEARING or state is None or not state.get("waiting") or "event" not in state:
+            return
+        del handheld.turns[chat]
+        await handheld.send({"type": "turn.failed", "turn": state["id"], "reason": "cancelled"})
+        self._offer_commands(handheld)
 
     async def _command_while_busy(self, handheld: Handheld, running: dict[str, Any], turn_id: str, text: str) -> None:
         """A slash command the owner sent while Hermes replies. Hermes deals with it as it
@@ -610,6 +642,7 @@ class GoblinLinkAdapter(BasePlatformAdapter):
         # and a turn left open would show a reply under way for good. What that later turn
         # answers comes as a notice (see send).
         await self._end_command(handheld, message_id)
+        await self._end_cleared(handheld, running["chat"], text)
 
     @staticmethod
     async def _end_command(handheld: Handheld, message_id: str, failed: str | None = None) -> None:
@@ -628,11 +661,30 @@ class GoblinLinkAdapter(BasePlatformAdapter):
         device_id, _, chat = chat_id.partition(":")
         return self._handhelds.get(device_id), chat
 
+    @staticmethod
+    def _is_turn(state: dict[str, Any], event: MessageEvent) -> bool:
+        """Whether ``event`` is the message of this turn. Hermes hands back the event it was
+        given, or, for a message it held back while busy, a copy with the same message id."""
+        known = state.get("event")
+        message_id = getattr(event, "message_id", None)
+        return known is event or (
+            known is not None and isinstance(message_id, str) and getattr(known, "message_id", None) == message_id
+        )
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        """Hermes starts on a message. It tells of the start and end of one it held back while
+        busy only to a platform that has this method, so it has to stay even if emptied."""
+        await super().on_processing_start(event)
+        for handheld in self._handhelds.values():
+            for state in handheld.turns.values():
+                if self._is_turn(state, event):
+                    state.pop("waiting", None)
+
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         await super().on_processing_complete(event, outcome)
         for handheld in self._handhelds.values():
             for chat, state in list(handheld.turns.items()):
-                if state.get("event") is not event:
+                if not self._is_turn(state, event):
                     continue
                 del handheld.turns[chat]
                 # What Hermes asked in this turn is over with it.
@@ -675,6 +727,14 @@ class GoblinLinkAdapter(BasePlatformAdapter):
                 return SendResult(success=True, message_id=message_id)
             return SendResult(success=await handheld.send(frame), message_id=message_id)
         state = handheld.turns.get(chat)
+        if state is not None and state.get("waiting") and isinstance(reply_to, str):
+            if reply_to == state.get("message_id"):
+                state.pop("waiting", None)  # a Hermes that did not say it started
+            elif not (metadata and metadata.get("notify") is True):
+                return SendResult(success=True, message_id=f"a-{uuid.uuid4().hex[:16]}")
+            else:
+                # An answer to something else, said while this turn waits its own: a notice.
+                state = None
         if state is None:
             # Nobody asked just now: a scheduled job's result, a late message.
             message_id = f"n-{uuid.uuid4().hex[:16]}"
