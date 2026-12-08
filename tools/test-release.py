@@ -20,6 +20,9 @@ CARGO = (source / "Cargo.toml").read_text(encoding="utf-8")
 PAK = (source / "pak.json").read_text(encoding="utf-8")
 CURRENT = release.cargo_version(CARGO)
 assert release.PLAIN.fullmatch(CURRENT), f"main's version {CURRENT} is not plain"
+# The plugin is released with the handheld's side, from the same commit, under the same number.
+PLUGIN = re.search(r"(?m)^version: (\S+)$", (source / "hermes-plugin/plugin.yaml").read_text(encoding="utf-8"))
+assert PLUGIN and PLUGIN[1] == CURRENT, f"plugin.yaml says {PLUGIN and PLUGIN[1]}, Cargo.toml says {CURRENT}"
 MAJOR, MINOR, _ = release.numbers(CURRENT)
 NEXT = f"{MAJOR}.{MINOR + 1}.0"
 

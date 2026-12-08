@@ -62,7 +62,8 @@ the store do not change.
 
 1. Open a release PR that sets the workspace version in `Cargo.toml` and `Cargo.lock`, the
    same version prefixed with `v` in `pak.json`, and its `changelog` entry there. That entry
-   opens the release notes.
+   opens the release notes. Set the same version in `hermes-plugin/plugin.yaml` (CI refuses a
+   plugin version that differs from the workspace's).
 2. When it is reviewed, contains `main`'s latest commit and its CI has passed, run the
    workflow on the PR's head commit with `stable`. It refuses unless `pak.json` names
    `v<Cargo.toml version>`, the version is plain `vX.Y.Z`, above the one `main` names, and
