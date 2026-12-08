@@ -22,6 +22,8 @@ This product includes software ported from the Muse Gadget SDK:
     Copyright (c) Meta Platforms, Inc. and affiliates.
     Licensed under the Apache License, Version 2.0.
     Upstream commit: 197033c0acd40946a18dc7edc4136f022c08a369
+    Followed since, by hand: the control stream on the Gadget API (4b9aba4) and
+    the device description in link.register (45f4d67).
 
 The `muse-proto` crate (crates/muse-proto) is a Rust port of the wire layer
 of that SDK, specifically the Python modules:

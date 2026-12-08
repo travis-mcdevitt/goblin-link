@@ -2,7 +2,7 @@
 //!
 //! Port of `link_client.py` on top of [`muse_proto`]. Opens a WebSocket to
 //! `/v1/noise` with the per-VM bearer, runs the Noise XX handshake via
-//! [`muse_proto::noise`], then opens a long-lived `POST /link-control` stream.
+//! [`muse_proto::noise`], then opens a long-lived `POST /api/gadget/control` stream on the VM's Gadget API.
 //! The read loop dispatches `link.invoke` to a [`CommandRunner`] and replies
 //! with `link.result`, handles `link.unpaired`, and demultiplexes HTTP-like
 //! response streams. Device-originated requests (`send_chat`, `request`,
@@ -38,7 +38,15 @@ use muse_proto::{ApplicationResponse, Header, ResetCode, ServiceType};
 use crate::error::{LinkError, LinkResult};
 
 const NOISE_PATH: &str = "/v1/noise";
-const CONTROL_PATH: &str = "/link-control";
+const CONTROL_PATH: &str = "/api/gadget/control";
+/// The control stream, and every message on it, goes to the VM's Gadget API; every other
+/// request goes to its daemon.
+const CONTROL_SERVICE: ServiceType = ServiceType::Gadget;
+/// What the device is, as the SDK's `protocols/DEVICE.md` has a gadget say it: the family
+/// every device built from the SDK registers, and a model id and name of this project's own.
+const DEVICE_FAMILY: &str = "gadget";
+const MODEL_ID: &str = "goblin-link";
+const MODEL_NAME: &str = "Goblin Link";
 const CHAT_PATH: &str = "/chat/stream";
 const SUBSCRIBE_PATH: &str = "/chat/subscribe";
 const APP_ID: &str = "musegadget";
@@ -126,8 +134,9 @@ impl DeviceDescription {
             "display_name": self.display_name,
             "platform": "linux",
             "version": self.version,
-            "device_family": "homehub",
-            "model_id": "linux",
+            "device_family": DEVICE_FAMILY,
+            "model_id": MODEL_ID,
+            "metadata": {"model_name": MODEL_NAME},
             "is_wakeup_supported": false,
             "commands_v2": self.commands,
         })
@@ -1173,7 +1182,7 @@ async fn open_control_stream(shared: &Arc<Shared>) -> LinkResult<()> {
     let enc = io.transport.start_stream_request(
         "POST",
         CONTROL_PATH,
-        ServiceType::Daemon,
+        CONTROL_SERVICE,
         &[],
         random_chunk_id(&mut OsRng),
     )?;
@@ -1185,7 +1194,7 @@ async fn open_control_stream(shared: &Arc<Shared>) -> LinkResult<()> {
     let frames = io.transport.encrypt_body_chunk(
         stream_id,
         &encoded,
-        ServiceType::Daemon,
+        CONTROL_SERVICE,
         false,
         random_chunk_id(&mut OsRng),
     )?;
@@ -1205,7 +1214,7 @@ async fn send_control(shared: &Arc<Shared>, message: &Value) -> LinkResult<()> {
     let frames = io.transport.encrypt_body_chunk(
         stream_id,
         &encoded,
-        ServiceType::Daemon,
+        CONTROL_SERVICE,
         false,
         random_chunk_id(&mut OsRng),
     )?;
@@ -1318,7 +1327,7 @@ async fn run_read_loop(shared: &Arc<Shared>, source: &mut SplitStream<WsStream>)
             }
             DecryptedFrame::Response { response, .. } => {
                 if !(200..300).contains(&response.status) {
-                    log::warn!("/link-control refused: HTTP {}", response.status);
+                    log::warn!("{CONTROL_PATH} refused: HTTP {}", response.status);
                     return if response.status == 403 {
                         Outcome::Forbidden
                     } else {

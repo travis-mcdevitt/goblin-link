@@ -25,9 +25,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use muse_proto::control::{encode_message, MessageDecoder};
+use muse_proto::envelope::{decode_service_frame, decode_service_request, ServiceType};
 use muse_proto::framing::{encode_noise_frames, random_chunk_id, NoiseFrameDecoder};
 use muse_proto::noise::{CipherState, NoiseXXResponder, OsKeySource};
-use muse_proto::transport::{decode_request_envelope, encode_response_envelope};
+use muse_proto::transport::encode_response_envelope;
 use muse_proto::{
     ApplicationRequest, ApplicationResponse, BodyChunk, FrameBody, Header, ServiceFrame,
 };
@@ -69,6 +70,7 @@ struct Shared {
     pending_events: Mutex<Vec<Value>>,
     registered: watch::Sender<bool>,
     node_id: Mutex<Option<String>>,
+    registration: Mutex<Value>,
     script: Script,
 }
 
@@ -132,6 +134,7 @@ impl SimVm {
             pending_events: Mutex::new(Vec::new()),
             registered: reg_tx,
             node_id: Mutex::new(None),
+            registration: Mutex::new(Value::Null),
             script,
         });
         let task = tokio::spawn(run_server(listener, shared.clone()));
@@ -145,6 +148,11 @@ impl SimVm {
     /// The `host:port` the client should connect to (`noise_host`).
     pub fn host(&self) -> String {
         self.addr.to_string()
+    }
+
+    /// The `params` of the device's `link.register`, once it has registered.
+    pub fn registration(&self) -> Value {
+        self.shared.registration.lock().unwrap().clone()
     }
 
     /// Resolves once the device has registered; returns its node id.
@@ -261,16 +269,21 @@ async fn read_loop(shared: Arc<Shared>, mut source: SplitStream<ServerWs>, mut r
             Ok(None) => continue,
             Err(_) => break,
         };
-        let frame = match decode_request_envelope(&reassembled) {
+        // As the VM does, by the service a frame names: the control stream lives on the
+        // Gadget API and nowhere else, everything else on the daemon.
+        let (service, frame) = match decode_service_request(&reassembled)
+            .and_then(|r| Ok((r.service, decode_service_frame(&r.payload)?)))
+        {
             Ok(f) => f,
             Err(_) => break,
         };
+        let gadget = service == ServiceType::Gadget;
         let stream_id = frame.stream_id;
         let control_id = shared.control_stream_id.load(Ordering::SeqCst);
 
         match frame.body {
             Some(FrameBody::Request(req)) => {
-                if req.path == "/link-control" {
+                if gadget && req.path == "/api/gadget/control" {
                     shared.control_stream_id.store(stream_id, Ordering::SeqCst);
                     // Open the control response stream (kept open).
                     open_response(&shared, stream_id).await;
@@ -283,7 +296,7 @@ async fn read_loop(shared: Arc<Shared>, mut source: SplitStream<ServerWs>, mut r
                 }
             }
             Some(FrameBody::BodyChunk(chunk)) => {
-                if stream_id == control_id {
+                if stream_id == control_id && gadget {
                     for message in control_decoder.feed(&chunk.data).unwrap_or_default() {
                         handle_control(&shared, message).await;
                     }
@@ -334,6 +347,7 @@ async fn handle_control(shared: &Arc<Shared>, message: Value) {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             *shared.node_id.lock().unwrap() = node_id;
+            *shared.registration.lock().unwrap() = obj.get("params").cloned().unwrap_or_default();
             // Acknowledge: a message carrying the register id and no method.
             shared.send_control(&json!({"id": id, "ok": true})).await;
             shared.registered.send_replace(true);

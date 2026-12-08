@@ -85,6 +85,7 @@ fn service_type(n: i64) -> ServiceType {
         1 => ServiceType::Sentinel,
         2 => ServiceType::Vault,
         3 => ServiceType::Authd,
+        6 => ServiceType::Gadget,
         other => panic!("unknown service {other}"),
     }
 }
@@ -256,4 +257,22 @@ fn frame_value(f: &ServiceFrame) -> Value {
         Some(FrameBody::Reset(r)) => (Value::from("reset"), reset_value(r)),
     };
     serde_json::json!({"stream_id": f.stream_id, "kind": kind, "value": value})
+}
+
+/// The Gadget API's service number is not in the vectors, which were dumped before the SDK
+/// had it: `SERVICE_GADGET = 6` in its `noise/envelope.py`.
+#[test]
+fn the_gadget_service_is_six_on_the_wire() {
+    let request = ServiceRequest {
+        service: ServiceType::Gadget,
+        payload: vec![0xAB],
+    };
+    let wire = encode_service_request(&request);
+    // Field 1 as a varint, then the payload as field 2.
+    assert_eq!(wire, [0x08, 0x06, 0x12, 0x01, 0xAB]);
+    assert_eq!(decode_service_request(&wire).unwrap(), request);
+    assert_eq!(
+        muse_proto::transport::service_from_name("gadget").unwrap(),
+        ServiceType::Gadget
+    );
 }

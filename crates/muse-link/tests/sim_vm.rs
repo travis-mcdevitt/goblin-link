@@ -70,6 +70,11 @@ async fn registers_with_the_vm() {
     session.wait_registered().await.expect("registered");
     let node = sim.wait_registered().await;
     assert_eq!(node, "homelink-abc123");
+    // What the device is, as the SDK has a gadget say it.
+    let said = sim.registration();
+    assert_eq!(said["device_family"], "gadget");
+    assert_eq!(said["model_id"], "goblin-link");
+    assert_eq!(said["metadata"]["model_name"], "Goblin Link");
     session.request_stop();
     assert_eq!(session.wait_closed().await, Outcome::Stopped);
 }
