@@ -591,6 +591,15 @@ class BusyCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.adapter._on_frame(self.handheld, {"type": "turn.cancel", "id": "t5"})
         self.assertEqual(self.handled[-1].text, "/stop")
         self.assertEqual(self.said("t5"), ["turn.accepted", "turn.failed"])
+        # A /stop Hermes could not take cleared nothing: the turn waits on.
+        await self.turn("t6", text="once more")
+
+        async def breaks(event):
+            raise RuntimeError("no")
+
+        self.hermes = breaks
+        await self.adapter._on_frame(self.handheld, {"type": "turn.cancel", "id": "t6"})
+        self.assertEqual(self.said("t6"), ["turn.accepted"])
 
     async def test_a_turn_hermes_started_on_is_ended_by_hermes_alone(self):
         self.free()

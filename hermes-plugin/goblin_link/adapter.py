@@ -603,6 +603,7 @@ class GoblinLinkAdapter(BasePlatformAdapter):
             await self.handle_message(event)
         except Exception as exc:
             logger.warning("Goblin Link: %s was not taken: %s", command, type(exc).__name__)
+            return  # Hermes cleared nothing
         finally:
             state["quiet"] = False
         await self._end_cleared(handheld, state["chat"], command)
