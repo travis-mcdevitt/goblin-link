@@ -5,6 +5,8 @@
 pub mod app;
 pub mod data;
 pub mod live;
+#[cfg(feature = "live-video")]
+pub mod live_video;
 pub mod media;
 
 pub use app::App;

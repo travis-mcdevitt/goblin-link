@@ -937,6 +937,7 @@ dependencies = [
  "sdl2",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

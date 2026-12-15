@@ -231,6 +231,8 @@ fn run_sdl(opts: Options) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let texture_creator = sdl_canvas.texture_creator();
+    #[cfg(feature = "live-video")]
+    let mut video_texture = None;
     let mut texture = texture_creator
         .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ABGR8888, w, h)
         .map_err(|e| e.to_string())?;
@@ -531,6 +533,21 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                     .copy(&texture, None, None)
                     .map_err(|e| e.to_string())?;
                 u2 = Instant::now();
+            }
+            #[cfg(feature = "live-video")]
+            if let Some(picture) = app.video_frame() {
+                if !show_picture(
+                    &mut sdl_canvas,
+                    &texture_creator,
+                    &mut video_texture,
+                    &picture,
+                    w,
+                    h,
+                ) {
+                    app.video_failed();
+                }
+            } else {
+                video_texture = None;
             }
             sdl_canvas.present();
             // Textures not placed for a while go first when there are too many.
@@ -969,4 +986,53 @@ mod platform_input_tests {
             }
         }
     }
+}
+
+#[cfg(feature = "live-video")]
+fn show_picture<'a>(
+    canvas: &mut sdl2::render::WindowCanvas,
+    creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+    slot: &mut Option<sdl2::render::Texture<'a>>,
+    frame: &goblin_ui::live_video::Frame,
+    width: u32,
+    height: u32,
+) -> bool {
+    use sdl2::pixels::PixelFormatEnum::{IYUV, RGB24};
+    let (w, h) = frame.size();
+    // Keep the native call controls and status pill in the side margins.
+    let scale = (width as f64 * 0.56 / w as f64).min(height as f64 / h as f64);
+    let dw = (w as f64 * scale).round() as u32;
+    let dh = (h as f64 * scale).round() as u32;
+    let dst = sdl2::rect::Rect::new(
+        ((width - dw) / 2) as i32,
+        ((height - dh) / 2) as i32,
+        dw,
+        dh,
+    );
+    let same = slot
+        .as_ref()
+        .map(|t| t.query())
+        .filter(|q| q.width == w as u32 && q.height == h as u32);
+    let rgb = same.as_ref().is_some_and(|q| q.format == RGB24);
+    for format in [IYUV, RGB24] {
+        if rgb && format == IYUV {
+            continue;
+        }
+        if !same.as_ref().is_some_and(|q| q.format == format) {
+            *slot = creator
+                .create_texture_streaming(format, w as u32, h as u32)
+                .ok();
+        }
+        let Some(texture) = slot else { continue };
+        let updated = if format == IYUV {
+            let (y, u, v) = frame.planes();
+            texture.update_yuv(None, y, w, u, w / 2, v, w / 2).is_ok()
+        } else {
+            texture.update(None, &frame.rgb(), w * 3).is_ok()
+        };
+        if updated && canvas.copy(texture, None, dst).is_ok() {
+            return true;
+        }
+    }
+    false
 }

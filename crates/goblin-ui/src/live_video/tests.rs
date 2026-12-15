@@ -1,0 +1,276 @@
+use super::{
+    annex::{inspect, Size},
+    decoder::PROBE,
+    *,
+};
+use std::{os::unix::fs::PermissionsExt, path::Path};
+const FFMPEG: &str = "../../target/live-sim/ffmpeg";
+
+#[test]
+fn annex_bounds() {
+    let info = inspect(PROBE).unwrap();
+    assert!(info.idr);
+    assert_eq!(info.size, Some(Size(448, 768)));
+    for n in 0..PROBE.len() {
+        let _ = inspect(&PROBE[..n]);
+    }
+    assert!(inspect(&[0, 0, 1, 0x67, 66, 0, 0, 0, 0, 0, 0, 0]).is_none());
+    assert!(inspect(&[0, 0, 1, 0x65, 1].repeat(257)).is_none());
+    assert!(inspect(&[0, 0, 1, 0x65, 1].repeat(256)).is_some());
+    assert!(inspect(&[0, 0, 1, 0x65, 1, 0, 0, 1, 0x41, 1]).is_none());
+}
+
+async fn start(
+    decoder: Decoder,
+) -> (
+    UnixStream,
+    watch::Receiver<View>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let (mut sender, socket) = UnixStream::pair().unwrap();
+    let (tx, rx) = watch::channel(View::Starting);
+    let handle = tokio::spawn(async move { display(socket, decoder, &tx).await });
+    assert_eq!(sender.read_u8().await.unwrap(), b'R');
+    (sender, rx, handle)
+}
+async fn send(sender: &mut UnixStream, unit: &[u8]) {
+    sender.write_u32(unit.len() as u32).await.unwrap();
+    sender.write_all(unit).await.unwrap();
+}
+fn fixture(script: &str) -> (tempfile::TempDir, Decoder) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("decoder");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (dir, Decoder { path, modern: true })
+}
+
+#[tokio::test]
+async fn no_decoder_or_invalid_framing() {
+    assert!(Decoder::check(Path::new("/missing-decoder"))
+        .await
+        .is_none());
+    let (_dir, decoder) = fixture("printf garbage");
+    assert!(Decoder::check(&decoder.path).await.is_none());
+    for len in [0, MAX_UNIT as u32 + 1] {
+        let (mut sender, _, worker) = start(decoder.clone()).await;
+        sender.write_u32(len).await.unwrap();
+        assert_eq!(
+            worker.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[tokio::test]
+async fn crash_and_garbage_retry_once_then_stop() {
+    for script in ["exit 1", "printf 'garbage\\n'"] {
+        let (_dir, decoder) = fixture(script);
+        let (mut sender, view, worker) = start(decoder).await;
+        send(&mut sender, PROBE).await;
+        assert_eq!(
+            timeout(Duration::from_millis(250), sender.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            b'K'
+        );
+        assert!(matches!(*view.borrow(), View::Unavailable));
+        send(&mut sender, PROBE).await;
+        timeout(Duration::from_millis(250), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn blocked_child_is_stopped_and_cancellation_does_not_wait() {
+    let (_dir, decoder) = fixture("exec sleep 20");
+    let (mut sender, view, worker) = start(decoder).await;
+    for _ in 0..15 {
+        send(&mut sender, PROBE).await;
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        timeout(Duration::from_millis(1800), sender.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        b'K'
+    );
+    assert!(matches!(*view.borrow(), View::Unavailable));
+    send(&mut sender, PROBE).await;
+    sleep(Duration::from_millis(25)).await;
+    worker.abort();
+    assert!(timeout(Duration::from_millis(100), worker)
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_cancelled());
+}
+
+async fn generate(size: &str, n: &str) -> Vec<Vec<u8>> {
+    let out = tokio::process::Command::new(FFMPEG)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=size={size}:rate=25"),
+            "-frames:v",
+            n,
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-preset",
+            "veryfast",
+            "-profile:v",
+            "baseline",
+            "-tune",
+            "zerolatency",
+            "-g",
+            "25",
+            "-b:v",
+            "1M",
+            "-maxrate",
+            "1M",
+            "-bufsize",
+            "1M",
+            "-x264-params",
+            "aud=1:slice-max-size=900",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut starts = out
+        .stdout
+        .windows(5)
+        .enumerate()
+        .filter_map(|(i, nal)| (nal == [0, 0, 0, 1, 9]).then_some(i))
+        .collect::<Vec<_>>();
+    starts.push(out.stdout.len());
+    starts
+        .windows(2)
+        .map(|w| out.stdout[w[0]..w[1]].to_vec())
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires the synthetic simulator FFmpeg"]
+async fn real_decode_gap_and_resize() {
+    let decoder = Decoder::check(Path::new(FFMPEG)).await.unwrap();
+    assert!(Decoder {
+        modern: false,
+        ..decoder.clone()
+    }
+    .start(Size(448, 768))
+    .unwrap()
+    .probe()
+    .await
+    .is_some());
+    for bad in ["800x480", "768x528"] {
+        assert!(inspect(&generate(bad, "1").await[0]).is_none());
+    }
+    let (mut sender, mut view, worker) = start(decoder).await;
+    for _ in 0..5 {
+        send(&mut sender, PROBE).await;
+    }
+    assert_eq!(timeout(GAP, sender.read_u8()).await.unwrap().unwrap(), b'L');
+    let View::Live(frame) = view.borrow().clone() else {
+        panic!("no frame")
+    };
+    assert_eq!(frame.size(), (448, 768));
+    assert!(frame.rgb()[0] > 245);
+    assert_eq!(
+        timeout(GAP + Duration::from_millis(250), sender.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        b'K'
+    );
+    assert!(matches!(*view.borrow_and_update(), View::Unavailable));
+    for size in ["320x240", "448x768"] {
+        for unit in generate(size, "8").await {
+            send(&mut sender, &unit).await;
+        }
+        assert_eq!(timeout(GAP, sender.read_u8()).await.unwrap().unwrap(), b'L');
+        let View::Live(frame) = view.borrow_and_update().clone() else {
+            panic!("no frame")
+        };
+        assert_eq!(format!("{}x{}", frame.w, frame.h), size);
+    }
+    drop(sender);
+    assert!(timeout(Duration::from_millis(250), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+}
+
+#[tokio::test]
+#[ignore = "60 s paced software decode with the synthetic simulator FFmpeg"]
+async fn paced_decode() {
+    use std::{cell::RefCell, collections::VecDeque};
+    let decoder = Decoder::check(Path::new(FFMPEG)).await.unwrap();
+    const N: usize = 1500;
+    let units = generate("448x768", "1500").await;
+    assert_eq!(units.len(), N);
+    let (mut sender, mut view, worker) = start(decoder).await;
+    let times = RefCell::new(VecDeque::new());
+    let mut delays = Vec::new();
+    let started = Instant::now();
+    let push = async {
+        for (i, unit) in units.iter().enumerate() {
+            sleep_until(started + Duration::from_millis(i as u64 * 40)).await;
+            times.borrow_mut().push_back(Instant::now());
+            send(&mut sender, unit).await;
+        }
+        // Advance the Annex B parser past the final slice.
+        sleep_until(started + Duration::from_secs(60)).await;
+        send(&mut sender, PROBE).await;
+    };
+    let drain = async {
+        while delays.len() < N {
+            if !matches!(
+                timeout(Duration::from_millis(500), view.changed()).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+            assert!(matches!(*view.borrow_and_update(), View::Live(_)));
+            delays.push(
+                times
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap()
+                    .elapsed()
+                    .as_micros(),
+            );
+        }
+    };
+    tokio::join!(push, drain);
+    worker.abort();
+    delays.sort_unstable();
+    let p95 = delays[delays.len() * 95 / 100];
+    eprintln!(
+        "{} frames, {} bit/s, p95 {p95} us",
+        delays.len(),
+        units.iter().map(Vec::len).sum::<usize>() * 8 / 60
+    );
+    assert!(delays.len() >= 1485);
+    assert!(p95 <= 120_000);
+}

@@ -221,6 +221,8 @@ pub struct LiveProvider {
     older_added: usize,
     /// The call in progress (from `voice.call` events), and why the last one ended.
     call: Option<crate::data::CallView>,
+    #[cfg(feature = "live-video")]
+    video: Option<crate::live_video::Receiver>,
     call_end: Option<String>,
     connect_error: Option<String>,
     dirty: bool,
@@ -292,6 +294,8 @@ impl LiveProvider {
             older_loading: false,
             older_added: 0,
             call: None,
+            #[cfg(feature = "live-video")]
+            video: None,
             call_end: None,
             connect_error: None,
             dirty: true,
@@ -361,6 +365,10 @@ impl LiveProvider {
     }
 
     fn drop_client(&mut self, why: &str) {
+        #[cfg(feature = "live-video")]
+        {
+            self.video = None;
+        }
         self.client = None;
         // Whether a note on its way arrived will not be heard now: stop waiting for it.
         self.discarded_note = None;
@@ -767,6 +775,10 @@ impl LiveProvider {
             Pending::CallStart => {
                 if !ok {
                     self.call = None;
+                    #[cfg(feature = "live-video")]
+                    {
+                        self.video = None;
+                    }
                     self.call_end = Some(if err_text.is_empty() {
                         "could not start".into()
                     } else {
@@ -816,6 +828,10 @@ impl LiveProvider {
     /// conversation, side chats, inbox, command log and what Muse was doing. Each profile is
     /// another account; none of one may stay on screen under another's name.
     fn forget_profile(&mut self) {
+        #[cfg(feature = "live-video")]
+        {
+            self.video = None;
+        }
         self.rows.clear();
         self.builds.clear();
         self.requests.clear();
@@ -987,6 +1003,10 @@ impl LiveProvider {
                         })
                     }
                     None => {
+                        #[cfg(feature = "live-video")]
+                        {
+                            self.video = None;
+                        }
                         if self.call.take().is_some() {
                             self.call_end = Some(c.reason.unwrap_or_else(|| "ended".into()));
                         }
@@ -1366,13 +1386,37 @@ impl DataProvider for LiveProvider {
         self.call_end.take()
     }
 
+    #[cfg(feature = "live-video")]
+    fn video_frame(&self) -> Option<std::sync::Arc<crate::live_video::Frame>> {
+        self.video.as_ref()?.frame()
+    }
+    #[cfg(feature = "live-video")]
+    fn video_failed(&mut self) {
+        self.video = None;
+    }
+    #[cfg(feature = "live-video")]
+    fn video_unavailable(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.unavailable())
+    }
     fn call_start(&mut self) -> Result<(), String> {
         self.online()?;
+        #[cfg(feature = "live-video")]
+        let video = (self.agent_kind() == Some(crate::data::AgentKind::Muse)
+            && self.setting("voice.live_video") == Some(serde_json::Value::Bool(true)))
+        .then_some(true);
+        #[cfg(not(feature = "live-video"))]
+        let video = None;
         let params = goblin_ipc::types::VoiceCallStartParams {
-            video: None,
+            video,
             chat: Some(self.active.clone()),
         };
         self.request(params, Pending::CallStart)?;
+        #[cfg(feature = "live-video")]
+        {
+            self.video = video.and_then(|_| {
+                crate::live_video::Receiver::start(self.socket.with_file_name("video.sock"))
+            });
+        }
         self.call = Some(crate::data::CallView {
             phase: crate::data::CallPhase::Connecting,
             muted: false,
@@ -1382,6 +1426,10 @@ impl DataProvider for LiveProvider {
     }
 
     fn call_end(&mut self) {
+        #[cfg(feature = "live-video")]
+        {
+            self.video = None;
+        }
         self.send(goblin_ipc::types::VoiceCallEndParams {}, Pending::Ack);
     }
 
@@ -1754,6 +1802,10 @@ impl DataProvider for LiveProvider {
     }
 
     fn pump(&mut self, now_ms: u64) -> bool {
+        #[cfg(feature = "live-video")]
+        if let Some(v) = self.video.as_mut() {
+            self.dirty |= v.changed();
+        }
         if self.client.is_none() && now_ms >= self.next_connect_ms {
             self.try_connect(now_ms);
             self.next_health_ms = now_ms + HEALTH_MS;
