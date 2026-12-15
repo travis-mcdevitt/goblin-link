@@ -35,6 +35,13 @@ struct Harness {
 }
 
 async fn start(script: Script) -> Harness {
+    start_with_platform(script, None).await
+}
+
+async fn start_with_platform(
+    script: Script,
+    platform: Option<Arc<goblin_platform::Platform>>,
+) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let runtime = tmp.path().join("run");
@@ -87,7 +94,7 @@ async fn start(script: Script) -> Harness {
         "0".into(),
         bus.clone(),
         profiles,
-        None,
+        platform,
         settings,
         consent,
         "test".into(),
@@ -641,6 +648,74 @@ async fn muse_installs_and_removes_what_it_built() {
     let list: BuildsListResult = client.request(BuildsListParams {}).await.unwrap();
     assert_eq!(list.items.len(), 1);
     assert_eq!(list.items[0].state, BuildState::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_guide_is_public_and_parameterless_even_with_access_off() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("platform.toml"),
+        "id = 'fixture'\nmodel = 'Pocket One'\n[display]\nwidth = 640\nheight = 480\n",
+    )
+    .unwrap();
+    let platform = goblin_platform::Platform::load(dir.path()).unwrap();
+    let h = start_with_platform(script_with_reply(), Some(Arc::new(platform))).await;
+    let reg = h._sim.registration();
+    let spec = &reg["commands_v2"]["device.guide"];
+    assert_eq!(spec["required"], json!({}));
+    assert_eq!(spec["optional"], json!({}));
+    let client = connect(&h.socket).await;
+    let invoke = |command, params| {
+        tokio::time::timeout(Duration::from_secs(5), h._sim.invoke(command, params))
+    };
+    let about = invoke("handheld.about", json!({})).await.unwrap();
+    let mut previous = None;
+    for enabled in [true, false] {
+        client
+            .request(ConsentUpdate {
+                shell: Some(false),
+                files: Some(FileScope::Home),
+                drop_ins: Some(false),
+                file_read: Some(enabled),
+                file_write: Some(enabled),
+                builds: Some(if enabled {
+                    BuildAccess::Ask
+                } else {
+                    BuildAccess::Off
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let before = h.state.consent();
+        let r = invoke("device.guide", json!({})).await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        let guide = r["payload"]["guide"].as_str().unwrap();
+        assert_eq!(r["payload"], json!({"format":"markdown", "guide":guide}));
+        assert!(guide.starts_with("# ") && guide.len() <= 4096);
+        assert!(guide.contains(about["payload"]["device"]["model"].as_str().unwrap()));
+        for fact in ["640", "480", "Select", "Menu", "disconnect", "reopen"] {
+            assert!(guide.contains(fact), "{guide}");
+        }
+        for private in [
+            reg["node_id"].as_str().unwrap(),
+            "homes/",
+            "system.run",
+            "file.read",
+            "build.install",
+        ] {
+            assert!(!guide.contains(private), "{guide}");
+        }
+        if let Some(first) = previous.replace(guide.to_owned()) {
+            assert_eq!(guide, first);
+        }
+        let bad = invoke("device.guide", json!({"extra":true})).await.unwrap();
+        assert_eq!(bad["ok"], false);
+        assert!(bad.get("payload").is_none());
+        assert_eq!(h.state.consent(), before);
+    }
+    let denied = invoke("build.list", json!({})).await.unwrap();
+    assert_eq!(denied["ok"], false);
 }
 
 /// `handheld.about` is always allowed and says what the profile may do, with what each

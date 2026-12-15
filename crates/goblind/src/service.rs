@@ -82,6 +82,14 @@ fn now_unix() -> u64 {
 /// and, with a simulated-VM config, by the integration tests.
 pub async fn run_one_session(state: &Arc<DaemonState>, mut config: SessionConfig) -> Outcome {
     config.device = state.device();
+    // The shared command list also goes to Hermes. Only Muse has a device guide.
+    if let Some(commands) = config.device.commands.as_object_mut() {
+        commands.insert("device.guide".into(), serde_json::json!({
+            "description": "Get a short Markdown guide to this handheld, its controls, exit and recovery.",
+            "required": {},
+            "optional": {}
+        }));
+    }
     config.invoke_slots = Some(state.invoke_slots.clone());
     config.register_device = true;
     // Kept so a call can open its own voice session to the same VM.
