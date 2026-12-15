@@ -671,6 +671,19 @@ impl Speaker {
 
 // ---- the call ---------------------------------------------------------------------------------
 
+fn call_start(call_id: &str, device_id: &str, thread_id: Option<&str>, greeting: bool) -> Value {
+    // Omit the device class: Muse's wearable profile can discard the caller's opening words.
+    let mut start = json!({
+        "type": "hatch.voice.call.start", "call_id": call_id,
+        "device_id": device_id, "call_media_type": "audio",
+        "proactive_greeting_enabled": greeting,
+    });
+    if let Some(t) = thread_id {
+        start["thread_id"] = json!(t);
+    }
+    start
+}
+
 /// Runs one call until it ends; returns the reason (`local_end`, `remote_stop`, `remote_end`,
 /// `idle_timeout`, `overall_timeout` or an error description).
 pub async fn run(
@@ -713,14 +726,7 @@ pub async fn run(
         Ok(s) => s,
         Err(e) => return format!("could not start the call: {e}"),
     };
-    let mut start = json!({
-        "type": "hatch.voice.call.start", "call_id": call_id, "device": "mcu-wearable",
-        "device_id": device_id, "call_media_type": "audio",
-        "proactive_greeting_enabled": greeting,
-    });
-    if let Some(t) = &thread_id {
-        start["thread_id"] = json!(t);
-    }
+    let start = call_start(&call_id, &device_id, thread_id.as_deref(), greeting);
     let mut reason = match send_line(&mut stream, &start).await {
         Err(e) => format!("could not start the call: {e}"),
         Ok(()) => {
@@ -1131,6 +1137,25 @@ enum EventOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_start_uses_the_default_profile() {
+        for greeting in [false, true] {
+            let mut expected = json!({
+                "type": "hatch.voice.call.start",
+                "call_id": "call-1",
+                "device_id": "device-2",
+                "call_media_type": "audio",
+                "proactive_greeting_enabled": greeting,
+            });
+            assert_eq!(call_start("call-1", "device-2", None, greeting), expected);
+            expected["thread_id"] = json!("thread-3");
+            assert_eq!(
+                call_start("call-1", "device-2", Some("thread-3"), greeting),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn playback_is_bounded_and_flush_interrupts_a_blocked_writer() {
