@@ -45,6 +45,8 @@ pub struct Script {
     pub subscribe_events: Vec<Value>,
     /// Whether `/chat/subscribe` reports the chat as known (200) or absent (404).
     pub subscribe_known: bool,
+    /// Status and raw JSON for the Gadget name lookup. None leaves it unanswered.
+    pub gadget_me: Option<(i32, Vec<u8>)>,
 }
 
 impl Default for Script {
@@ -53,6 +55,7 @@ impl Default for Script {
             chat_ack: json!({"message_id": "u1", "session_id": "main"}),
             subscribe_events: Vec::new(),
             subscribe_known: true,
+            gadget_me: Some((404, Vec::new())),
         }
     }
 }
@@ -71,6 +74,7 @@ struct Shared {
     registered: watch::Sender<bool>,
     node_id: Mutex<Option<String>>,
     registration: Mutex<Value>,
+    requests: Mutex<Vec<(ServiceType, String)>>,
     script: Script,
 }
 
@@ -135,6 +139,7 @@ impl SimVm {
             registered: reg_tx,
             node_id: Mutex::new(None),
             registration: Mutex::new(Value::Null),
+            requests: Mutex::new(Vec::new()),
             script,
         });
         let task = tokio::spawn(run_server(listener, shared.clone()));
@@ -153,6 +158,11 @@ impl SimVm {
     /// The `params` of the device's `link.register`, once it has registered.
     pub fn registration(&self) -> Value {
         self.shared.registration.lock().unwrap().clone()
+    }
+
+    /// Service and path of each request, including refusals.
+    pub fn requests(&self) -> Vec<(ServiceType, String)> {
+        self.shared.requests.lock().unwrap().clone()
     }
 
     /// Resolves once the device has registered; returns its node id.
@@ -195,6 +205,13 @@ impl SimVm {
         self.shared
             .send_control(&json!({"event": "link.unpaired"}))
             .await;
+    }
+
+    /// Drop this connection without revoking the pairing.
+    pub async fn disconnect(&self) {
+        if let Some(ctx) = self.shared.send.lock().await.as_mut() {
+            let _ = ctx.sink.close().await;
+        }
     }
 
     /// Stops the server.
@@ -269,8 +286,7 @@ async fn read_loop(shared: Arc<Shared>, mut source: SplitStream<ServerWs>, mut r
             Ok(None) => continue,
             Err(_) => break,
         };
-        // As the VM does, by the service a frame names: the control stream lives on the
-        // Gadget API and nowhere else, everything else on the daemon.
+        // Route by service as well as path, as the VM does.
         let (service, frame) = match decode_service_request(&reassembled)
             .and_then(|r| Ok((r.service, decode_service_frame(&r.payload)?)))
         {
@@ -283,10 +299,41 @@ async fn read_loop(shared: Arc<Shared>, mut source: SplitStream<ServerWs>, mut r
 
         match frame.body {
             Some(FrameBody::Request(req)) => {
+                shared
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .push((service, req.path.clone()));
+                if req.path == "/api/gadget/me" {
+                    if !gadget
+                        || !*shared.registered.borrow()
+                        || req.verb != "GET"
+                        || !req.end_body
+                        || !req.body.is_empty()
+                        || req.headers.len() != 2
+                        || !req
+                            .headers
+                            .iter()
+                            .any(|h| h.key == "x-app-id" && h.value == "musegadget")
+                        || !req
+                            .headers
+                            .iter()
+                            .any(|h| h.key == "x-request-id" && !h.value.is_empty())
+                    {
+                        respond(&shared, stream_id, 400, Vec::new(), true).await;
+                    } else if let Some((status, body)) = &shared.script.gadget_me {
+                        respond(&shared, stream_id, *status, body.clone(), true).await;
+                    }
+                    continue;
+                }
                 if gadget && req.path == "/api/gadget/control" {
                     shared.control_stream_id.store(stream_id, Ordering::SeqCst);
                     // Open the control response stream (kept open).
                     open_response(&shared, stream_id).await;
+                    continue;
+                }
+                if service != ServiceType::Daemon {
+                    respond(&shared, stream_id, 404, Vec::new(), true).await;
                     continue;
                 }
                 if req.end_body {
@@ -365,6 +412,18 @@ async fn handle_control(shared: &Arc<Shared>, message: Value) {
 }
 
 async fn handle_request(shared: &Arc<Shared>, stream_id: i64, req: ApplicationRequest) {
+    if req.path == "/identity" {
+        // The old avatar route must never supply a fallback name.
+        respond(
+            shared,
+            stream_id,
+            200,
+            br#"{"result":{"name":"Legacy"}}"#.to_vec(),
+            true,
+        )
+        .await;
+        return;
+    }
     if req.path == "/chat/stream" {
         let body = serde_json::to_vec(&shared.script.chat_ack).unwrap_or_default();
         respond(shared, stream_id, 200, body, true).await;
