@@ -11,6 +11,7 @@ name = "goblin-ui"
 path = "src/main.rs"
 
 [dependencies]
+crc32fast = "1"
 goblin-ui-kit = { path = "../goblin-ui-kit" }
 goblin-ipc = { path = "../goblin-ipc", features = ["blocking"] }
 goblin-platform = { path = "../goblin-platform" }

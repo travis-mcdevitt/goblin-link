@@ -1487,6 +1487,7 @@ impl DataProvider for MockProvider {
                     reaction: None,
                 });
             }
+            "speaking" => self.speaking = true,
             "working" => {
                 self.chat.push(Turn::user("Build me a tiny platformer."));
                 self.quick.clear();

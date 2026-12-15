@@ -242,6 +242,8 @@ pub struct App {
     was_busy: bool,
     /// The agent's own avatar, once the daemon has prepared it.
     avatar: Option<crate::media::AvatarAssets>,
+    /// A published revision is immutable, even when none of its files decode.
+    avatar_dir_seen: Option<String>,
     /// The avatar frame shown last tick (a change means a redraw).
     avatar_frame_seen: Option<usize>,
     /// Decoded pictures for media tiles and the viewer.
@@ -398,6 +400,7 @@ impl App {
             toast: None,
             was_busy: false,
             avatar: None,
+            avatar_dir_seen: None,
             avatar_frame_seen: None,
             pics: crate::media::PictureCache::default(),
             sheet_profile: String::new(),
@@ -536,7 +539,7 @@ impl App {
             && (!self.data.agent_busy() || self.only_steps_move())
             && self.data.status().link == LinkState::Connected
             && !self.data.main_chat().is_empty()
-            && self.avatar.as_ref().is_some_and(|a| a.still.is_some())
+            && self.avatar.as_ref().is_some_and(|a| a.poster().is_some())
             && !self.show_fps
     }
 
@@ -687,9 +690,17 @@ impl App {
         self.content_h_of(key) - self.scroll_of(key) > self.body_h * 0.5
     }
 
-    /// Which avatar clip plays now: "working" while Muse works, "idle" during a call, and
-    /// none at rest (the still picture shows).
+    /// Only audio playback or the speaking phase of a call moves a pixel avatar.
+    /// The original clips play while working or on a call.
     fn avatar_state(&self) -> Option<&'static str> {
+        if self.avatar.as_ref().is_some_and(|a| a.has_pixel()) {
+            let speaking = self.data.speaking()
+                || self
+                    .data
+                    .call()
+                    .is_some_and(|c| c.phase == crate::data::CallPhase::Speaking);
+            return speaking.then_some("speaking");
+        }
         if self.data.agent_busy() {
             Some("working")
         } else if self.data.call().is_some() {
@@ -797,12 +808,11 @@ impl App {
             self.show_toast(ToastKind::Error, "Profile not changed", &error);
             changed = true;
         }
-        // The agent's avatar: load it when the daemon says where it is (or it changed), and
-        // step its clip while Muse is working or on a call. At rest it is a still picture, so
-        // nothing redraws.
+        // Remember failures too, or an unreadable revision triggers I/O and a redraw every tick.
         let dir = self.data.avatar_dir();
-        if dir.as_deref() != self.avatar.as_ref().map(|a| a.dir.as_str()) {
+        if dir != self.avatar_dir_seen {
             self.avatar = dir.as_deref().and_then(crate::media::AvatarAssets::load);
+            self.avatar_dir_seen = dir;
             changed = true;
         }
         let frame = match (&self.avatar, self.avatar_state()) {
@@ -2773,7 +2783,7 @@ impl App {
                 {
                     a.frame(state, now).cloned()
                 }
-                _ => a.still.clone(),
+                _ => a.poster().cloned(),
             },
             None => None,
         };
@@ -3356,7 +3366,7 @@ impl App {
         let face = self
             .avatar
             .as_ref()
-            .and_then(|a| a.still.as_ref())
+            .and_then(|a| a.poster())
             .or_else(|| hermes.then(|| hermes_face(p.theme.mode)).flatten());
         match face {
             // The agent's own picture, as in the chat header.
