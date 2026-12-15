@@ -13,6 +13,20 @@ Keys: arrows are the D-pad, Enter is A, Backspace is B, `A` is X, `S` is Y, `Q`/
 L1/R1, `E`/`R` are L2/R2, Tab is Select, Space is Start, `M` is Menu, `F`/`G` are F1/F2.
 Nothing here talks to Muse.
 
+### Pixel avatar preview
+
+The mock chat accepts a prepared avatar directory in `GOBLIN_DEMO_AVATAR`.
+Keep the usual `avatar.png` and `meta.json` (for example, `{"size":176,"fps":10,"clips":{}}`).
+To opt in, put a synthetic [v1 pixel pack](https://github.com/facebookincubator/muse-gadget-sdk/blob/5e011153dca517d7f75ac530ab868f083f38880d/protocols/PIXEL_AVATAR.md)
+in `avatar.mspix` and add `pixel_source_key` to the local metadata with the expected
+32-byte source key in hex. Use the fixture's key, independent of the pack being checked.
+These are local preview files. The daemon does not download or install pixel packs.
+Missing, mismatched or invalid packs leave the original still and clips in use.
+
+Use the screenshot screens `chat` and `chat@speaking` to compare the poses.
+Run `tools/test-in-container.sh --locked -p goblin-ui --lib -- pixel` to exercise the
+mock chat and generated fixtures without preparing files.
+
 ## For the TrimUI Brick
 
 The Brick's own SDL2 is used at run time, so the build only needs it to link

@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use goblin_ui_kit::Image;
 
+mod pixel;
+
 /// One picture or clip attached to a message.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Media {
@@ -359,10 +361,9 @@ impl Drop for ClipPlayer {
 /// The agent's own avatar as the daemon prepared it (`<profile>/avatar/<revision>/`): a still
 /// picture and, per state, a clip as raw RGBA frames.
 pub struct AvatarAssets {
-    /// The directory these came from.
-    pub dir: String,
     /// The still picture.
     pub still: Option<Image>,
+    pixel: Option<pixel::PixelAvatar>,
     size: u32,
     fps: u32,
     clips: HashMap<String, Vec<u32>>,
@@ -374,10 +375,18 @@ impl AvatarAssets {
     /// Loads the avatar from `dir`; `None` if it is not ready or unreadable.
     pub fn load(dir: &str) -> Option<AvatarAssets> {
         let root = std::path::Path::new(dir);
-        let meta: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("meta.json")).ok()?).ok()?;
-        let size = meta.get("size")?.as_u64()? as u32;
-        let fps = (meta.get("fps")?.as_u64()? as u32).clamp(1, 30);
+        let mut bytes = Vec::new();
+        std::fs::File::open(root.join("meta.json"))
+            .ok()?
+            .take(16_385)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 16_384 {
+            return None;
+        }
+        let meta: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let size = u32::try_from(meta.get("size")?.as_u64()?).ok()?;
+        let fps = meta.get("fps")?.as_u64()?.clamp(1, 30) as u32;
         if size == 0 || size > 512 {
             return None;
         }
@@ -405,12 +414,16 @@ impl AvatarAssets {
             clips.insert(name.clone(), px);
         }
         let still = Image::load_png(&root.join("avatar.png")).ok();
-        if still.is_none() && clips.is_empty() {
+        let pixel = meta
+            .get("pixel_source_key")
+            .and_then(|k| k.as_str())
+            .and_then(|key| pixel::PixelAvatar::load(root, key));
+        if still.is_none() && clips.is_empty() && pixel.is_none() {
             return None;
         }
         Some(AvatarAssets {
-            dir: dir.to_owned(),
             still,
+            pixel,
             size,
             fps,
             clips,
@@ -418,15 +431,30 @@ impl AvatarAssets {
         })
     }
 
-    /// Which frame of `state`'s clip shows at `now_ms`, or `None` when that clip is absent.
+    pub(crate) fn has_pixel(&self) -> bool {
+        self.pixel.is_some()
+    }
+
+    pub(crate) fn poster(&self) -> Option<&Image> {
+        self.pixel.as_ref().map(|p| &p.idle).or(self.still.as_ref())
+    }
+
+    /// Idle pixel avatars use the poster. Speech changes pose at most four times a second.
     pub fn frame_index(&self, state: &str, now_ms: u64) -> Option<usize> {
+        if self.pixel.is_some() {
+            return (state == "speaking").then_some(((now_ms / 250) % 2) as usize);
+        }
         let px = self.clips.get(state)?;
         let frames = px.len() / (self.size * self.size) as usize;
-        (frames > 0).then(|| ((now_ms * self.fps as u64 / 1000) % frames as u64) as usize)
+        (frames > 0)
+            .then(|| ((now_ms.saturating_mul(self.fps as u64) / 1000) % frames as u64) as usize)
     }
 
     /// The frame of `state`'s clip at `now_ms` (falling back to the "idle" clip).
     pub fn frame(&mut self, state: &str, now_ms: u64) -> Option<&Image> {
+        if let Some(pixel) = &self.pixel {
+            return Some(pixel.frame(self.frame_index(state, now_ms) == Some(0)));
+        }
         let state = if self.clips.contains_key(state) {
             state
         } else {
