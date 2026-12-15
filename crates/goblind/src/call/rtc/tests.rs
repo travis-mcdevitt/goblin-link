@@ -191,3 +191,145 @@ async fn dial_can_be_muted_or_cancelled_before_noise_is_ready() {
     .unwrap()
     .is_none());
 }
+
+struct SyntheticPeer {
+    events: mpsc::Receiver<Event>,
+    mic: mpsc::Sender<Vec<u8>>,
+    sent: mpsc::Sender<bool>,
+}
+impl Duplex for SyntheticPeer {
+    async fn receive(&mut self) -> Option<Event> {
+        self.events.recv().await
+    }
+    async fn send(
+        &mut self,
+        samples: &[i16; 480],
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Option<()> {
+        assert!(valid());
+        self.sent.try_send(samples.iter().any(|s| *s != 0)).unwrap();
+        // Keep the synthetic microphone loud, even while it is locally gated.
+        self.mic
+            .try_send(5000i16.to_le_bytes().repeat(960))
+            .unwrap();
+        Some(())
+    }
+    fn needs_keyframe(&self) -> bool {
+        false
+    }
+    async fn request_keyframe(&mut self) -> Option<()> {
+        Some(())
+    }
+}
+
+struct Observe;
+impl CallObserver for Observe {
+    fn phase(&self, _: Phase, _: bool, _: f64) {}
+    fn caption(&self, _: bool, _: &str, _: bool) {
+        panic!("direct calls have no captions")
+    }
+}
+
+#[tokio::test]
+async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() {
+    use std::process::{Command, Stdio};
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("video.sock");
+    let (result, display) = tokio::join!(Relay::open(&path), async {
+        let mut viewer = UnixStream::connect(&path).await.unwrap();
+        viewer.write_u8(b'R').await.unwrap();
+        viewer
+    });
+    let relay = result.unwrap();
+    let output = dir.path().join("pcm");
+    let target = output.clone();
+    let speaker = Output(Some(Speaker::with_spawn(move || {
+        let sink = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&target)
+            .ok()?;
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(sink)
+            .spawn()
+            .ok()
+    })));
+    let (tx, mut cmds) = mpsc::channel(4);
+    let signal = Fake {
+        case: "success",
+        calls: Mutex::new(vec![]),
+        tx: tx.clone(),
+    };
+    let call = Call {
+        signal: &signal,
+        device: "local",
+        thread: Some("test"),
+        valid: &|| true,
+        limit: Duration::from_secs(1),
+    };
+    let (mic_tx, mic) = mpsc::channel(2);
+    let (sent, mut outgoing) = mpsc::channel(32);
+    let (inbound, events) = mpsc::channel(32);
+    let peer = SyntheticPeer {
+        events,
+        mic: mic_tx,
+        sent,
+    };
+    let session = call.drive(
+        &mut cmds,
+        false,
+        async { Some(relay) },
+        |relay, _, _, control| async move {
+            Some(pump(peer, relay, control, mic, speaker, &Observe, &|| true).await)
+        },
+    );
+    let controls = async {
+        // The display is connected and never reads. Fill its entire byte budget.
+        for _ in 0..6 {
+            inbound
+                .send(Event::Video(muse_rtc::video::Unit {
+                    bytes: vec![1; muse_rtc::video::MAX_UNIT],
+                    idr: true,
+                }))
+                .await
+                .unwrap();
+        }
+        assert_eq!(outgoing.recv().await, Some(false));
+        assert_eq!(outgoing.recv().await, Some(true));
+        tx.send(CallCmd::Mute(true)).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(outgoing.recv().await, Some(false));
+        }
+        drop(display);
+        tx.send(CallCmd::Mute(false)).await.unwrap();
+        assert_eq!(outgoing.recv().await, Some(true));
+        for _ in 0..20 {
+            inbound.send(Event::Audio(vec![5000; 480])).await.unwrap();
+        }
+        while !output.metadata().is_ok_and(|m| m.len() >= 960) {
+            assert_eq!(outgoing.recv().await, Some(false));
+        }
+        let barge = Instant::now();
+        tx.send(CallCmd::BargeIn).await.unwrap();
+        while outgoing.recv().await == Some(false) {}
+        assert!(barge.elapsed() < Duration::from_millis(100));
+        let after = output.metadata().unwrap().len();
+        for _ in 0..3 {
+            assert_eq!(outgoing.recv().await, Some(true));
+        }
+        assert_eq!(after, output.metadata().unwrap().len());
+        let end = Instant::now();
+        tx.send(CallCmd::End).await.unwrap();
+        end
+    };
+    let (reason, end) = timeout(Duration::from_secs(3), async {
+        tokio::join!(session, controls)
+    })
+    .await
+    .unwrap();
+    assert_eq!(reason.as_deref(), Some("local_end"));
+    assert!(end.elapsed() < Duration::from_secs(1));
+    assert_eq!(*signal.calls.lock().unwrap(), [ENDPOINT, JOIN, END]);
+}

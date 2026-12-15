@@ -243,71 +243,153 @@ impl Request<'_> {
         result
     }
 
-    async fn play(
-        &self,
-        mut media: Media,
-        mut relay: Relay,
-        mut control: watch::Receiver<Controls>,
-    ) -> String {
+    async fn play(&self, media: Media, relay: Relay, control: watch::Receiver<Controls>) -> String {
         if !(self.valid)() {
             return "pairing_changed".into();
         }
-        let (tx, mut mic) = mpsc::channel(2);
+        let (tx, mic) = mpsc::channel(2);
         let Ok(_mic) = Mic::start(self.platform, tx) else {
             return "No microphone".into();
         };
         let speaker = Output(Some(Speaker::start(self.platform)));
-        let mut timer = interval(TICK);
-        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let start = Instant::now();
-        let mut active = start;
-        let mut sent_state = None;
-        let mut input = VecDeque::new();
-        let mut audio = Audio::default();
-        let mut interrupt = 0;
-        let mut last_picture = start;
-        loop {
-            tokio::select! {
-                biased;
-                _=timer.tick()=>{
-                    let now=Instant::now();
-                    if start.elapsed()>=OVERALL_TIMEOUT{return "overall_timeout".into()}
-                    if active.elapsed()>=IDLE_TIMEOUT{return "idle_timeout".into()}
-                    let controls=*control.borrow_and_update();
-                    if interrupt!=controls.interrupt{
-                        interrupt=controls.interrupt;
-                        audio.barge(now);speaker.flush();input.clear();
-                    }
-                    while let Ok(bytes)=mic.try_recv(){
-                        // arecord produces 40 ms. Keep only the freshest complete capture.
-                        input.clear();
-                        input.extend(bytes.chunks_exact(2).map(|v|i16::from_le_bytes([v[0],v[1]])));
-                    }
-                    if mic.is_closed(){return "Microphone stopped".into()}
-                    let out=audio.next(now);
-                    if !out.is_empty() && speaker.play(out).is_err(){speaker.flush();}
-                    let speaking=audio.speaking(now);
-                    let samples=mic_frame(&mut input,controls.muted || speaking);
-                    if speaking || samples.iter().any(|s|s.unsigned_abs()>1000){active=now;}
-                    if media.send_audio(&samples,self.valid).await.is_none(){return "Media disconnected".into()}
-                    let stale=last_picture.elapsed()>=Duration::from_secs(2);
-                    if (relay.needs_key() || media.needs_keyframe() || stale) && media.request_keyframe().await.is_none(){return "Media disconnected".into()}
-                    let video=if !stale && relay.live(){VideoState::Live}else if start.elapsed()<Duration::from_secs(2){VideoState::Starting}else{VideoState::Unavailable};
-                    let phase=if speaking{Phase::Speaking}else{Phase::Listening};
-                    let state=(phase,controls.muted,video,start.elapsed().as_secs());
-                    if sent_state!=Some(state){
-                        self.observer.video(video);
-                        self.observer.phase(phase,controls.muted,start.elapsed().as_secs_f64());
-                        sent_state=Some(state);
-                    }
+        pump(
+            media,
+            relay,
+            control,
+            mic,
+            speaker,
+            self.observer,
+            self.valid,
+        )
+        .await
+    }
+}
+
+// Keep device and socket setup outside the paced loop so the same loop can
+// be exercised with a synthetic microphone, speaker and media peer.
+trait Duplex {
+    async fn receive(&mut self) -> Option<Event>;
+    async fn send(&mut self, samples: &[i16; 480], valid: &(dyn Fn() -> bool + Sync))
+        -> Option<()>;
+    fn needs_keyframe(&self) -> bool;
+    async fn request_keyframe(&mut self) -> Option<()>;
+}
+impl Duplex for Media {
+    async fn receive(&mut self) -> Option<Event> {
+        Media::receive(self).await
+    }
+    async fn send(
+        &mut self,
+        samples: &[i16; 480],
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Option<()> {
+        self.send_audio(samples, valid).await
+    }
+    fn needs_keyframe(&self) -> bool {
+        Media::needs_keyframe(self)
+    }
+    async fn request_keyframe(&mut self) -> Option<()> {
+        Media::request_keyframe(self).await
+    }
+}
+
+async fn pump(
+    mut media: impl Duplex,
+    mut relay: Relay,
+    mut control: watch::Receiver<Controls>,
+    mut mic: mpsc::Receiver<Vec<u8>>,
+    speaker: Output,
+    observer: &dyn CallObserver,
+    valid: &(dyn Fn() -> bool + Sync),
+) -> String {
+    let mut timer = interval(TICK);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let start = Instant::now();
+    let mut active = start;
+    let mut sent_state = None;
+    let mut input = VecDeque::new();
+    let mut audio = Audio::default();
+    let mut interrupt = 0;
+    let mut last_picture = start;
+    loop {
+        let packet = tokio::select! {
+            biased;
+            _=timer.tick()=>None,
+            packet=media.receive()=>Some(packet),
+        };
+        if let Some(event) = packet {
+            match event {
+                Some(Event::Video(unit)) => {
+                    last_picture = Instant::now();
+                    relay.push(unit);
                 }
-                packet=media.receive()=>match packet{
-                    Some(Event::Video(unit))=>{last_picture=Instant::now();relay.push(unit);}
-                    Some(Event::Audio(samples))=>audio.push(samples,Instant::now()),
-                    Some(Event::Skip)=>{}
-                    None=>return "Media disconnected".into(),
-                }
+                Some(Event::Audio(samples)) => audio.push(samples, Instant::now()),
+                Some(Event::Skip) => {}
+                None => return "Media disconnected".into(),
             }
+            continue;
+        }
+        let now = Instant::now();
+        if start.elapsed() >= OVERALL_TIMEOUT {
+            return "overall_timeout".into();
+        }
+        if active.elapsed() >= IDLE_TIMEOUT {
+            return "idle_timeout".into();
+        }
+        let controls = *control.borrow_and_update();
+        if interrupt != controls.interrupt {
+            interrupt = controls.interrupt;
+            audio.barge(now);
+            speaker.flush();
+            input.clear();
+        }
+        while let Ok(bytes) = mic.try_recv() {
+            // arecord produces 40 ms. Keep only the freshest complete capture.
+            input.clear();
+            input.extend(
+                bytes
+                    .chunks_exact(2)
+                    .map(|v| i16::from_le_bytes([v[0], v[1]])),
+            );
+        }
+        if mic.is_closed() {
+            return "Microphone stopped".into();
+        }
+        let out = audio.next(now);
+        if !out.is_empty() && speaker.play(out).is_err() {
+            speaker.flush();
+        }
+        let speaking = audio.speaking(now);
+        let samples = mic_frame(&mut input, controls.muted || speaking);
+        if speaking || samples.iter().any(|s| s.unsigned_abs() > 1000) {
+            active = now;
+        }
+        if media.send(&samples, valid).await.is_none() {
+            return "Media disconnected".into();
+        }
+        let stale = last_picture.elapsed() >= Duration::from_secs(2);
+        if (relay.needs_key() || media.needs_keyframe() || stale)
+            && media.request_keyframe().await.is_none()
+        {
+            return "Media disconnected".into();
+        }
+        let video = if !stale && relay.live() {
+            VideoState::Live
+        } else if start.elapsed() < Duration::from_secs(2) {
+            VideoState::Starting
+        } else {
+            VideoState::Unavailable
+        };
+        let phase = if speaking {
+            Phase::Speaking
+        } else {
+            Phase::Listening
+        };
+        let state = (phase, controls.muted, video, start.elapsed().as_secs());
+        if sent_state != Some(state) {
+            observer.video(video);
+            observer.phase(phase, controls.muted, start.elapsed().as_secs_f64());
+            sent_state = Some(state);
         }
     }
 }

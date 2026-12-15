@@ -105,7 +105,7 @@ impl Speaker {
         })
     }
 
-    fn with_spawn(spawn: impl Fn() -> Option<Child> + Send + 'static) -> Speaker {
+    pub(super) fn with_spawn(spawn: impl Fn() -> Option<Child> + Send + 'static) -> Speaker {
         let playback = Arc::new((Mutex::new(Playback::default()), Condvar::new()));
         let shared = playback.clone();
         let worker = std::thread::spawn(move || {

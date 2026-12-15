@@ -195,3 +195,32 @@ impl Path {
         Some(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn consent_requires_a_fresh_matching_response_and_expires() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors.json")).unwrap();
+        let response = hex::decode(v["success"].as_str().unwrap()).unwrap();
+        let id = std::array::from_fn(|i| i as u8);
+        let now = Instant::now();
+        let mut path = Path {
+            socket: Socket::Udp(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            user: "server:abcd".into(),
+            password: "p".repeat(24),
+            tie: 123,
+            pending: vec![(id, now - Duration::from_secs(6))],
+            consent: now,
+            checked: now,
+        };
+        assert!(!path.verify(&response));
+        path.pending = vec![(id, now)];
+        assert!(path.verify(&response));
+        assert!(!path.verify(&response));
+        path.consent = now - Duration::from_secs(31);
+        assert!(path.maintain().await.is_none());
+    }
+}

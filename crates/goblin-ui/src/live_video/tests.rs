@@ -277,25 +277,33 @@ async fn paced_decode() {
 
 // Run alone in the throwaway container. Include FFmpeg as well as the UI worker.
 fn rss_kib() -> u64 {
-    let mut pids = vec![std::process::id()];
-    let mut total = 0;
-    while let Some(pid) = pids.pop() {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-        let rss = status.lines().find(|s| s.starts_with("VmRSS:")).unwrap();
-        total += rss
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
-        let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
-        pids.extend(
-            children
-                .split_whitespace()
-                .map(|s| s.parse::<u32>().unwrap()),
-        );
+    use std::collections::HashSet;
+    let parent = std::process::id();
+    let mut children = HashSet::new();
+    // The test and its Tokio runtime run on a harness thread. Linux lists a
+    // child under the task that spawned it, not necessarily the process leader.
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        let file = task.unwrap().path().join("children");
+        if let Ok(list) = std::fs::read_to_string(file) {
+            children.extend(list.split_whitespace().map(|s| s.parse::<u32>().unwrap()));
+        }
     }
-    total
+    assert_eq!(children.len(), 1, "expected one running FFmpeg child");
+    let child = *children.iter().next().unwrap();
+    let executable = std::fs::read_link(format!("/proc/{child}/exe")).unwrap();
+    assert_eq!(executable.file_name().unwrap(), "ffmpeg");
+    [parent, child]
+        .into_iter()
+        .map(|pid| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            let rss = status.lines().find(|s| s.starts_with("VmRSS:")).unwrap();
+            rss.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        })
+        .sum()
 }
 
 #[tokio::test]

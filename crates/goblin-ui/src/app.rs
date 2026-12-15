@@ -2984,10 +2984,16 @@ impl App {
         // piece has scrolled to, which is also what lets it be drawn once and moved.
         let scroll = scroll.round();
         let prof1 = std::time::Instant::now();
-        let content_h = self.render_body(&mut p, active, body_area, scroll);
+        // The picture replaces the transcript. Preserve its scroll position
+        // without laying out or focusing invisible message actions on every frame.
+        let content_h = if showing_video {
+            self.content_h_of(key) + body_area.h
+        } else {
+            self.render_body(&mut p, active, body_area, scroll)
+        };
         let prof2 = std::time::Instant::now();
         let max_scroll = (content_h - body_area.h).max(0.0);
-        if on_chat {
+        if on_chat && !showing_video {
             if let Some(before) = self.hold_view.take() {
                 let grown = max_scroll - before;
                 if grown > 0.5 {
@@ -3027,9 +3033,6 @@ impl App {
             if scroll > 1.0 {
                 p.edge_fade(body_area, false);
             }
-        }
-        if showing_video {
-            p.clear_page();
         }
         // The header changes when what it shows does, not when the chat under it moves.
         let header_key = goblin_ui_kit::widgets::sprite_key(&(
@@ -3094,17 +3097,19 @@ impl App {
 
         // Keep focus above its content but below transient notifications. The viewer
         // covers the screen and has nothing to focus.
-        if matches!(
-            self.overlay,
-            Overlay::Viewer { .. }
-                | Overlay::Profile { .. }
-                | Overlay::Pairing
-                | Overlay::Provider { .. }
-                | Overlay::Commands
-                | Overlay::Welcome
-                | Overlay::Controls
-                | Overlay::Build { .. }
-        ) {
+        if showing_video
+            || matches!(
+                self.overlay,
+                Overlay::Viewer { .. }
+                    | Overlay::Profile { .. }
+                    | Overlay::Pairing
+                    | Overlay::Provider { .. }
+                    | Overlay::Commands
+                    | Overlay::Welcome
+                    | Overlay::Controls
+                    | Overlay::Build { .. }
+            )
+        {
             p.ui.ring.target = None;
         }
         let ring_moving = p.draw_focus_ring();

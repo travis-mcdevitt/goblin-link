@@ -14,7 +14,7 @@ EXAMPLES = json.loads((ROOT / "docs/ipc-examples.json").read_text())["methods"]
 PICTURE = (ROOT / "crates/goblin-ui/src/probe.h264").read_bytes()
 
 
-async def exercise(directory, enabled):
+async def exercise(directory, enabled, approval=False):
     control = directory / "active"
     frames = directory / ".video-c-1.sock"
     keys = directory / "keys"
@@ -30,10 +30,11 @@ async def exercise(directory, enabled):
                 msg = json.loads(line)
                 method = msg["method"]
                 reply = EXAMPLES.get(method, {}).get("result", {})
-                if method == "requests.list":
+                if method == "requests.list" and not approval:
                     reply = {"items": []}
                 if method == "settings.get":
                     reply = {"values": {"voice.live_video": enabled}}
+                assert method not in ("chat.send", "requests.decide")
                 if method.startswith("voice."):
                     await pressed.put((method, msg["params"]))
                 writer.write(json.dumps({"id": msg["id"], "ok": True, "result": reply}).encode() + b"\n")
@@ -105,8 +106,12 @@ async def exercise(directory, enabled):
                 stats = (await app.stderr.read()).decode()
                 if enabled:
                     copies = re.search(r"stats: video copies ([0-9]+)", stats)
-                    assert copies and int(copies[1]) >= 60, stats
-                    print(copies[0])
+                    if approval:
+                        assert not copies, stats
+                        print("Pending approval remained above video")
+                    else:
+                        assert copies and int(copies[1]) >= 60, stats
+                        print(copies[0])
                 if failed.done():
                     failed.result()
         finally:
@@ -117,9 +122,9 @@ async def exercise(directory, enabled):
 
 
 async def main():
-    for enabled in (False, True):
+    for enabled, approval in [(False, False), (True, False), (True, True)]:
         with tempfile.TemporaryDirectory() as tmp:
-            await exercise(Path(tmp), enabled)
+            await exercise(Path(tmp), enabled, approval)
 
 
 if __name__ == "__main__":

@@ -126,6 +126,26 @@ impl Assembler {
 mod tests {
     use super::*;
     #[test]
+    fn reordered_or_truncated_fragments_need_a_fresh_idr() {
+        let mut a = Assembler::default();
+        assert!(a.push(0, 0, true, &[101, 1]).is_some());
+        for (seq, ts, last, p) in [
+            (1, 1, false, [124, 129, 1]),
+            (3, 1, true, [124, 65, 3]),
+            (2, 1, false, [124, 1, 2]),
+            (4, 2, true, [65, 1, 1]),
+            (5, 3, true, [124, 133, 1]),
+        ] {
+            assert!(a.push(seq, ts, last, &p).is_none());
+            if seq != 1 {
+                assert!(a.needs_key());
+            }
+        }
+        assert!(a.push(6, 4, true, &[101, 1]).unwrap().idr);
+        assert!(a.push(7, 5, true, &[65, 1]).is_some());
+    }
+
+    #[test]
     fn bounds_fragments_loss_and_recovery() {
         let mut a = Assembler::default();
         assert!(a.push(65535, 0, false, &[124, 133, 1]).is_none());
