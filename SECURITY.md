@@ -235,3 +235,19 @@ Please report security problems privately, through the repository's "Report a
 vulnerability" (private advisory) feature, not in a public issue. Say what you found, how to
 reproduce it, and which version. This is a spare-time project; expect a reply within a week
 or two.
+
+## Experimental incoming call video
+
+Normal builds and ordinary voice calls use the existing Muse link. A build with
+`live-video` requires a separate opt-in on the profile and a request from the
+local UI. Only then can Muse supply a public media endpoint over the existing
+voice session. The endpoint learns the handheld's network address. ICE checks
+use UDP and TCP, and authenticated SRTP carries two-way Opus and incoming H.264.
+No camera or outgoing video track is opened. Losing consent, the control link
+or the pairing stops direct media. The call sends an end request after any
+attempted JOIN. A new audio call requires confirmed cleanup after a failed JOIN.
+
+The daemon passes encoded pictures through a same-user socket (0600). The UI
+runs FFmpeg as a separate child with pipe input only. No media URL is opened.
+A decoder failure restores the avatar. Closing the last UI still ends a call
+so the microphone cannot stay on unattended.

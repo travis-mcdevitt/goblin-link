@@ -343,7 +343,13 @@ async fn a_hermes_profile_links_chats_and_says_who_it_is() {
     let texts: Vec<&str> = history.messages.iter().map(|m| m.text.as_str()).collect();
     assert_eq!(texts, ["hi", "Hello there"]);
     // And has no live call.
-    let call = h.client.request(VoiceCallStartParams { chat: None }).await;
+    let call = h
+        .client
+        .request(VoiceCallStartParams {
+            chat: None,
+            video: None,
+        })
+        .await;
     assert!(call.is_err());
 }
 

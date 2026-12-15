@@ -979,6 +979,7 @@ dependencies = [
  "log",
  "muse-link",
  "muse-pair",
+ "muse-rtc",
  "serde",
  "serde_json",
  "sha2",

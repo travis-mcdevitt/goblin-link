@@ -16,6 +16,8 @@
 //! own `Child` handles.
 
 mod devices;
+#[cfg(feature = "live-video")]
+pub(crate) mod rtc;
 use devices::{Mic, Speaker};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -78,6 +80,14 @@ pub enum Phase {
 
 /// Reports from the call to the daemon.
 pub trait CallObserver: Send + Sync {
+    /// Present only for an opted-in profile and a requesting client.
+    #[cfg(feature = "live-video")]
+    fn video_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+    /// Report changes without generating captions or turn events.
+    #[cfg(feature = "live-video")]
+    fn video(&self, _state: goblin_ipc::types::VideoState) {}
     /// The call's state changed.
     fn phase(&self, phase: Phase, muted: bool, seconds: f64);
     /// Text of what is being said (`assistant`: Muse; otherwise the owner), growing until

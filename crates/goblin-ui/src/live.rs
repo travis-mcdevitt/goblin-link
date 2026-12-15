@@ -1369,6 +1369,7 @@ impl DataProvider for LiveProvider {
     fn call_start(&mut self) -> Result<(), String> {
         self.online()?;
         let params = goblin_ipc::types::VoiceCallStartParams {
+            video: None,
             chat: Some(self.active.clone()),
         };
         self.request(params, Pending::CallStart)?;
@@ -2386,6 +2387,7 @@ mod tests {
         }));
         assert_eq!(ids(&p), ["m1", "m2", "m25", "m3", "m4", "caption:a:0"]);
         p.on_event(Event::VoiceCall(goblin_ipc::types::VoiceCallEvent {
+            video: None,
             state: goblin_ipc::types::CallState::Ended,
             reason: None,
             muted: false,

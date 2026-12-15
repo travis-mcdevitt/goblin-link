@@ -167,6 +167,9 @@ pub struct ProfileSettings {
     /// is one they emptied.
     #[serde(rename = "hermes.pinned", deserialize_with = "pinned")]
     pub pinned: Option<Vec<String>>,
+    /// Opt in to direct media only for this profile.
+    #[serde(rename = "voice.live_video")]
+    pub live_video: bool,
 }
 
 impl Default for ProfileSettings {
@@ -174,6 +177,7 @@ impl Default for ProfileSettings {
         Self {
             show_steps: true,
             pinned: None,
+            live_video: false,
         }
     }
 }
@@ -208,7 +212,7 @@ fn pinned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>,
 
 impl ProfileSettings {
     /// Every key.
-    pub const KEYS: [&'static str; 2] = ["hermes.show_steps", "hermes.pinned"];
+    pub const KEYS: [&'static str; 3] = ["hermes.show_steps", "hermes.pinned", "voice.live_video"];
 
     /// All of them as a key/value map.
     pub fn to_map(&self) -> Map<String, Value> {
@@ -382,7 +386,12 @@ impl SettingsStore {
             if !own.is_empty() {
                 // Written after the device's: a request that changes both (no client sends
                 // one) could leave the first written if the second cannot be.
-                write_json_atomic(path, &after, 0o644)?;
+                // Keep an opt-out implicit, including on existing profiles.
+                let mut saved = after;
+                if !next.live_video {
+                    saved.remove("voice.live_video");
+                }
+                write_json_atomic(path, &saved, 0o644)?;
                 *profile = next;
                 changed.extend(own);
             }

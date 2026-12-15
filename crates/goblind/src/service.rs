@@ -94,6 +94,12 @@ pub async fn run_one_session(state: &Arc<DaemonState>, mut config: SessionConfig
     config.register_device = true;
     // Kept so a call can open its own voice session to the same VM.
     let kept = config.clone();
+    #[cfg(feature = "live-video")]
+    let binding = state
+        .profiles
+        .profile(&state.active())
+        .ok()
+        .and_then(|profile| crate::call::rtc::Binding::at(profile.dir().join("pairing.json")));
 
     state.set_link_state(LinkState::Connecting, None);
     let runner = Arc::new(DaemonRunner::new(state.clone()));
@@ -129,7 +135,13 @@ pub async fn run_one_session(state: &Arc<DaemonState>, mut config: SessionConfig
     };
 
     state.set_link(Some(crate::backend::Link::Muse(Box::new(
-        crate::muse::Link::new(session.clone(), kept, state.started()),
+        crate::muse::Link::new(
+            session.clone(),
+            kept,
+            state.started(),
+            #[cfg(feature = "live-video")]
+            binding,
+        ),
     ))));
     state.set_link_state(LinkState::Registering, None);
     match session.wait_registered().await {

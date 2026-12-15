@@ -1092,6 +1092,9 @@ pub struct VoiceSpeakParams {
 /// Params of `voice.call_start`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceCallStartParams {
+    /// Only a video-capable local client can request direct media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<ChatId>,
 }
@@ -1297,9 +1300,23 @@ pub struct VoiceSpeakingEvent {
     pub state: SpeakingState,
 }
 
+/// Receive-only display state. Absent for an ordinary audio call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoState {
+    /// Negotiation or decoder startup.
+    Starting,
+    /// The local display has decoded a picture.
+    Live,
+    /// The call can continue with the avatar.
+    Unavailable,
+}
+
 /// Payload of `voice.call`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceCallEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoState>,
     pub state: CallState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

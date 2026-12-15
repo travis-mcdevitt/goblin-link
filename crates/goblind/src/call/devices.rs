@@ -186,6 +186,16 @@ impl Speaker {
         }
     }
 
+    // Direct media already has a paced playout buffer. Do not let a stalled
+    // player accumulate a second backlog in front of the device.
+    #[cfg(feature = "live-video")]
+    pub(super) fn play_live(&self, pcm: Vec<u8>) -> Result<(), String> {
+        if !self.playback.0.lock().unwrap().queue.is_empty() {
+            self.flush();
+        }
+        self.play(pcm)
+    }
+
     pub(super) fn play(&self, pcm: Vec<u8>) -> Result<(), String> {
         if pcm.is_empty() {
             return Ok(());
