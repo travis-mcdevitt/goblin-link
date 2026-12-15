@@ -289,6 +289,7 @@ async fn a_hermes_profile_links_chats_and_says_who_it_is() {
     assert_eq!(hello["device"], "dev-1");
     assert!(hello["commands"]["file.read"].is_object(), "{hello}");
     assert!(hello["commands"]["system.run"].is_object());
+    assert!(hello["commands"].get("device.guide").is_none());
 
     h.client
         .subscribe(SubscribeParams {
@@ -361,6 +362,7 @@ async fn hermes_is_held_to_the_profiles_switches_like_any_agent() {
         ("c3", "file.read", json!({"path": token_file})),
         // Outside the profile's own folder.
         ("c4", "file.read", json!({"path": "/etc/hostname"})),
+        ("c5", "device.guide", json!({})),
     ];
     for (id, command, params) in &calls {
         h.fake
@@ -377,7 +379,7 @@ async fn hermes_is_held_to_the_profiles_switches_like_any_agent() {
             .unwrap()
     };
     assert_eq!(ok("c1"), json!(true));
-    for refused in ["c2", "c3", "c4"] {
+    for refused in ["c2", "c3", "c4", "c5"] {
         assert_eq!(ok(refused), json!(false), "{refused}: {results:?}");
     }
     assert!(

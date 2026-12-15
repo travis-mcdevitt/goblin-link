@@ -159,6 +159,12 @@ impl Platform {
         &self.config.id
     }
 
+    /// Public model name used in the handheld description and guide.
+    pub fn model(&self) -> &str {
+        let c = &self.config;
+        c.model.as_deref().or(c.name.as_deref()).unwrap_or(&c.id)
+    }
+
     /// The parsed configuration.
     pub fn config(&self) -> &PlatformConfig {
         &self.config
@@ -512,7 +518,7 @@ impl Platform {
             .collect();
         json!({
             "device": {
-                "model": c.model.as_deref().or(c.name.as_deref()).unwrap_or(&c.id),
+                "model": self.model(),
                 "qualified": c.qualified,
                 "arch": std::env::consts::ARCH,
                 "cpu": {"model": hw.cpu, "cores": cores, "max_mhz": max_mhz},

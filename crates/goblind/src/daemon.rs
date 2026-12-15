@@ -2150,6 +2150,40 @@ impl DaemonState {
         Ok(())
     }
 
+    // Use the same public facts as handheld.about without collecting live state,
+    // storage paths or profile settings. Keep the model to one short line of plain text.
+    fn device_guide(&self) -> Value {
+        let platform = self.platform.as_deref();
+        let model = platform
+            .map(|p| p.model())
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 128
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" -.,()+".contains(&b))
+            })
+            .unwrap_or("Linux handheld");
+        let screen = platform
+            .and_then(|p| p.display().ok())
+            .map(|d| format!(" with a {} × {} screen", d.width, d.height))
+            .unwrap_or_default();
+        let guide = format!(
+            "# Goblin Link on {model}\n\n\
+             This is a {} handheld{screen}. Goblin Link shows chats, suggested replies and approval cards. \
+             The active profile sets access. Use only registered commands within those limits.\n\n\
+             ## Controls\n\n\
+             Select shows the buttons for the current screen. In chat, press X to type and Start to send. \
+             Hold R1 to record a voice note and release to send. Press D-pad left for chats, A to select \
+             and B to return to the newest message or main chat. Follow the buttons shown on a card.\n\n\
+             ## Exit and recovery\n\n\
+             Open Menu to leave the app and stay connected or disconnect. If the connection drops, \
+             check Wi-Fi and reopen Goblin Link from the launcher.",
+            std::env::consts::ARCH
+        );
+        json!({"format": "markdown", "guide": guide})
+    }
+
     /// `handheld.about`: what the device is, how it stands right now, and what the profile
     /// being served may do on it, each permission with what it means.
     pub fn describe(&self) -> Value {
@@ -2392,6 +2426,14 @@ impl hermes_link::Runner for DaemonRunner {
         params: Map<String, Value>,
         timeout_ms: Option<i64>,
     ) -> Pin<Box<dyn Future<Output = Map<String, Value>> + Send>> {
+        if command == "device.guide" {
+            return Box::pin(async {
+                Map::from_iter([
+                    ("ok".into(), json!(false)),
+                    ("error".into(), json!("unsupported command: device.guide")),
+                ])
+            });
+        }
         CommandRunner::run(self, command, params, timeout_ms)
     }
 }
@@ -2457,8 +2499,10 @@ impl CommandRunner for DaemonRunner {
             let exec_command = command.clone();
             let build_state = state.clone();
             let result = tokio::task::spawn_blocking(move || {
-                if exec_command.starts_with("handheld.") {
+                if exec_command.starts_with("handheld.") || exec_command == "device.guide" {
                     let answer = match exec_command.as_str() {
+                        "device.guide" if params.is_empty() => Ok(build_state.device_guide()),
+                        "device.guide" => Err("device.guide takes no parameters".into()),
                         "handheld.about" => Ok(build_state.describe()),
                         "handheld.settings" => Ok(build_state.settings_report()),
                         "handheld.ask" => build_state.ask(&params),
