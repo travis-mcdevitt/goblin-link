@@ -233,6 +233,8 @@ fn run_sdl(opts: Options) -> Result<(), String> {
     let texture_creator = sdl_canvas.texture_creator();
     #[cfg(feature = "live-video")]
     let mut video_texture = None;
+    #[cfg(feature = "live-video")]
+    let mut video_copies = 0u64;
     let mut texture = texture_creator
         .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ABGR8888, w, h)
         .map_err(|e| e.to_string())?;
@@ -327,6 +329,11 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                     sprite_bytes as f32 / 1_048_576.0
                 );
                 (st_sprite_frames, st_fresh, st_fell_back) = (0, 0, 0);
+                #[cfg(feature = "live-video")]
+                if video_copies > 0 {
+                    eprintln!("stats: video copies {video_copies}");
+                    video_copies = 0;
+                }
                 st_phase = [0.0; 7];
                 (st_ms_sum, st_ms_max) = (0.0, 0.0);
                 (st_loops, st_events, st_dirty, st_anim) = (0, 0, 0, 0);
@@ -545,6 +552,8 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                     h,
                 ) {
                     app.video_failed();
+                } else if stats_on {
+                    video_copies = video_copies.saturating_add(1);
                 }
             } else {
                 video_texture = None;

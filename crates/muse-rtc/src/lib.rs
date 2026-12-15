@@ -2,6 +2,8 @@
 //! Signaling and device access belong to the caller. Never log packet or offer contents.
 mod join;
 mod path;
+mod playout;
+pub use playout::Playout;
 pub mod video;
 mod wire;
 
@@ -133,7 +135,11 @@ impl Media {
         self.path.send(&packet).await
     }
     /// Drive at 20 ms, including silence. The Opus RTP clock is always 48 kHz.
-    pub async fn send_audio(&mut self, samples: &[i16; 480]) -> Option<()> {
+    pub async fn send_audio(
+        &mut self,
+        samples: &[i16; 480],
+        owned: impl Fn() -> bool,
+    ) -> Option<()> {
         if self.heard.elapsed() >= Duration::from_secs(10) {
             return None;
         }
@@ -147,6 +153,10 @@ impl Media {
         self.seq = self.seq.wrapping_add(1);
         self.ts = self.ts.wrapping_add(960);
         let packet = self.tx.encrypt_rtp(b.get(..12 + n)?).ok()?;
+        // Maintenance can await a socket. Check the session again immediately before sending.
+        if !owned() {
+            return None;
+        }
         self.path.send(&packet).await
     }
 
@@ -248,7 +258,7 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/live-sim");
-        for kind in ["udp", "tcp", "both"] {
+        for kind in ["udp", "tcp", "both", "timing"] {
             let mut peer = Command::new("python3")
                 .args(["-B", "../../tools/sim-live-video.py", kind])
                 .env("PYTHONPATH", "packages:linux/src:linux/tests")
@@ -272,26 +282,52 @@ mod tests {
                 .await
                 .expect("authenticated path");
             let mut audio = 0;
-            let mut video = false;
+            let mut video = 0;
+            let paced = kind == "timing";
             let mut n = 0;
             let mut tick = tokio::time::interval(Duration::from_millis(20));
-            while n < 10 {
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut first = None;
+            let mut playout = 0;
+            let mut underruns = 0;
+            let mut picture_bytes = 0;
+            let mut pending = Playout::default();
+            while n < if paced { 500 } else { 10 } {
                 tokio::select! {
                     _=tick.tick()=>{
                         let samples=std::array::from_fn(|i| ((i as f32/8.).sin()*9000.) as i16);
-                        m.send_audio(&samples).await.unwrap();
-                        m.request_keyframe().await.unwrap();
+                        m.send_audio(&samples,||true).await.unwrap();
+                        if !paced {m.request_keyframe().await.unwrap();}
+                        if paced {
+                            let out=pending.tick();
+                            if !out.is_empty() {
+                                first.get_or_insert(n);
+                                assert_eq!(out.len(),960);
+                                playout+=1;
+                            }else if first.is_some(){
+                                eprintln!("empty playout at tick {n}");
+                                underruns+=1;
+                            }
+                        }
                         n+=1;
                     }
                     ev=m.receive()=>match ev.expect("connected"){
-                        Event::Audio(pcm)=>{assert_eq!(pcm.len(),480);if pcm.iter().any(|x|*x!=0){audio+=1;}}
-                        Event::Video(unit)=>{assert!(unit.idr);video=true;}
+                        Event::Audio(pcm)=>{assert_eq!(pcm.len(),480);if pcm.iter().any(|x|*x!=0){audio+=1;pending.push(pcm);}}
+                        Event::Video(unit)=>{if video==0{assert!(unit.idr)}video+=1;picture_bytes+=unit.bytes.len();}
                         Event::Skip=>{}
                     }
                 }
             }
+            assert!(m.send_audio(&[0; 480], || false).await.is_none());
             assert!(peer.wait().unwrap().success(), "{kind}");
-            assert!(audio > 0 && video, "{kind}");
+            assert!(audio > 0 && video > 0, "{kind}");
+            if paced {
+                eprintln!("{playout} simulated playout ticks, {underruns} underruns, {video} pictures, {} bit/s",picture_bytes*8/5);
+                eprintln!("First audio at tick {first:?}");
+                assert!(first.is_some_and(|tick| tick <= 6));
+                assert_eq!(underruns, 0);
+                assert_eq!(video, 125);
+            }
         }
     }
 }

@@ -208,6 +208,8 @@ struct ActiveToast {
 
 /// The application.
 pub struct App {
+    #[cfg(feature = "live-video")]
+    video_on_screen: bool,
     /// The active theme (re-themed live from Settings).
     pub theme: Theme,
     /// The data provider (mock for demos and tests, live IPC on the device).
@@ -463,6 +465,8 @@ impl App {
             phase_ms: [0.0; 4],
             quit: false,
             dirty: true,
+            #[cfg(feature = "live-video")]
+            video_on_screen: false,
             fixed_clock: true,
             clock_text: String::new(),
             now_ms: 0,
@@ -565,6 +569,11 @@ impl App {
     /// How long until something on screen changes by itself, when that is sooner than input
     /// can be waited for: the next step of the working dots. The shell sleeps no longer.
     pub fn wake_in(&self, now_ms: u64) -> Option<u64> {
+        // Poll the decoder without repainting a frame that has not changed.
+        #[cfg(feature = "live-video")]
+        if self.data.video_active() {
+            return Some(16);
+        }
         let step = goblin_ui_kit::widgets::DOT_STEP_MS;
         (self.steps_shown.is_some() && !self.reduce_motion).then(|| step - now_ms % step)
     }
@@ -1244,6 +1253,18 @@ impl App {
             } else if self.active() == Screen::Chat && self.data.active_chat() != MAIN_CHAT {
                 // B in a side chat goes back to the main chat.
                 self.open_chat(MAIN_CHAT);
+            }
+            return;
+        }
+        // Never activate a draft or suggestion hidden beneath a picture.
+        #[cfg(feature = "live-video")]
+        if self.video_on_screen && self.active() == Screen::Chat {
+            if ev.just_pressed(Button::Left) {
+                self.open_panel();
+            }
+            if ev.just_pressed(Button::X) {
+                self.keyboard_open = true;
+                self.kb = KeyboardState::default();
             }
             return;
         }
@@ -2775,7 +2796,6 @@ impl App {
             || !matches!(self.overlay, Overlay::None)
             || self.keyboard_open
             || self.waiting_request().is_some()
-            || self.chat_request().is_some()
             || self.toast.is_some()
             || self.sysvol_hud_until_ms != 0
         {
@@ -2889,6 +2909,10 @@ impl App {
         let settings_items = screens::SettingsTab::ALL.map(|t| t.item());
         #[cfg(feature = "live-video")]
         let showing_video = self.video_frame().is_some();
+        #[cfg(feature = "live-video")]
+        {
+            self.video_on_screen = showing_video;
+        }
         #[cfg(not(feature = "live-video"))]
         let showing_video = false;
         let header = Header {
@@ -4806,6 +4830,25 @@ mod note_input_tests {
             ui,
         );
         app.render(canvas, ui, 1000);
+    }
+
+    #[test]
+    #[cfg(feature = "live-video")]
+    fn hidden_draft_cannot_be_sent_from_video() {
+        let (mut app, _, mut ui) = app();
+        app.video_on_screen = true;
+        app.composer = "draft".into();
+        for button in [Button::A, Button::Start] {
+            app.handle(
+                InputEvent {
+                    button,
+                    phase: Phase::Press,
+                },
+                &mut ui,
+            );
+            assert_eq!(app.composer, "draft");
+            assert!(!app.keyboard_open);
+        }
     }
 
     #[test]

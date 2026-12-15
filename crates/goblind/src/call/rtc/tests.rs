@@ -76,6 +76,7 @@ async fn cleanup_is_once_and_fallback_requires_ack() {
         let outcome = call
             .drive(
                 &mut rx,
+                false,
                 async { (case != "decoder").then_some(()) },
                 |(), _, _, _| async { (case == "success").then(|| "local_end".to_string()) },
             )
@@ -101,7 +102,7 @@ fn silence_barge_and_playout_are_bounded() {
     for _ in 0..32 {
         audio.push(vec![2000; 480], now);
     }
-    assert_eq!(audio.pending.len(), 9600);
+    assert_eq!(audio.pending.queued_samples(), 9600);
     assert_eq!(audio.next(now).len(), 960);
     assert!(audio.speaking(now));
     let mut pcm = VecDeque::from(vec![1; 960]);
@@ -113,16 +114,16 @@ fn silence_barge_and_playout_are_bounded() {
     assert!(!audio.speaking(now));
     assert!(audio.next(now).is_empty());
     audio.push(vec![1000; 480], now + TICK);
-    assert!(audio.pending.is_empty());
+    assert!(audio.pending.queued_samples() == 0);
     audio.push(vec![1000; 480], now + TICK + SETTLE);
-    assert_eq!(audio.pending.len(), 480);
+    assert_eq!(audio.pending.queued_samples(), 480);
     audio.barge(now);
     for n in 1..150 {
         audio.push(vec![2000; 480], now + n * TICK);
     }
-    assert!(audio.pending.is_empty());
+    assert!(audio.pending.queued_samples() == 0);
     audio.push(vec![2000; 480], now + 150 * TICK);
-    assert_eq!(audio.pending.len(), 480);
+    assert_eq!(audio.pending.queued_samples(), 480);
 }
 
 #[test]
@@ -173,4 +174,20 @@ async fn slow_display_is_bounded_and_disconnect_does_not_block() {
     drop(stream);
     tokio::task::yield_now().await;
     assert!(!r.live());
+}
+
+#[tokio::test]
+async fn dial_can_be_muted_or_cancelled_before_noise_is_ready() {
+    let (tx, mut rx) = mpsc::channel(2);
+    tx.send(CallCmd::Mute(true)).await.unwrap();
+    let (_, muted) = dial(std::future::ready(()), &mut rx).await.unwrap();
+    assert!(muted);
+    tx.send(CallCmd::End).await.unwrap();
+    assert!(timeout(
+        Duration::from_millis(100),
+        dial(std::future::pending::<()>(), &mut rx)
+    )
+    .await
+    .unwrap()
+    .is_none());
 }

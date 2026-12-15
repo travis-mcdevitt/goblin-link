@@ -44,6 +44,26 @@ impl Binding {
     }
 }
 
+// The owner can hang up even while WebSocket setup or Noise is pending.
+pub(crate) async fn dial<T>(
+    connect: impl Future<Output = T>,
+    cmds: &mut mpsc::Receiver<CallCmd>,
+) -> Option<(T, bool)> {
+    tokio::pin!(connect);
+    let mut muted = false;
+    loop {
+        tokio::select! {
+            biased;
+            cmd=cmds.recv()=>match cmd{
+                Some(CallCmd::Mute(on))=>muted=on,
+                Some(CallCmd::BargeIn)=>{},
+                _=>return None,
+            },
+            session=&mut connect=>return Some((session,muted)),
+        }
+    }
+}
+
 trait Signal {
     async fn request(&self, route: &str, body: Option<Value>) -> Option<Value>;
 }
@@ -97,6 +117,7 @@ impl<S: Signal> Call<'_, S> {
     async fn drive<T, F, Fut>(
         &self,
         cmds: &mut mpsc::Receiver<CallCmd>,
+        muted: bool,
         preflight: impl Future<Output = Option<T>>,
         connected: F,
     ) -> Option<String>
@@ -110,7 +131,10 @@ impl<S: Signal> Call<'_, S> {
         let call_id = muse_link::random_uuid();
         let start = SystemTime::now();
         let mut sent = false;
-        let (control, rx) = watch::channel(Controls::default());
+        let (control, rx) = watch::channel(Controls {
+            muted,
+            ..Controls::default()
+        });
         let mut monitor = interval(Duration::from_millis(100));
         let outcome = {
             let attempt = async {
@@ -190,10 +214,10 @@ pub(crate) struct Request<'a> {
     pub valid: &'a (dyn Fn() -> bool + Sync),
 }
 impl Request<'_> {
-    pub async fn run(&self, cmds: &mut mpsc::Receiver<CallCmd>) -> Option<String> {
+    pub async fn run(&self, cmds: &mut mpsc::Receiver<CallCmd>, muted: bool) -> Option<String> {
         let path = self.observer.video_path()?;
         self.observer.video(VideoState::Starting);
-        self.observer.phase(Phase::Connecting, false, 0.);
+        self.observer.phase(Phase::Connecting, muted, 0.);
         let call = Call {
             signal: self.session,
             device: self.device,
@@ -204,6 +228,7 @@ impl Request<'_> {
         let result = call
             .drive(
                 cmds,
+                muted,
                 async { Relay::open(path).await.ok() },
                 |relay, offer, payload, rx| async move {
                     let answer = offer.answer(&payload)?;
@@ -224,6 +249,9 @@ impl Request<'_> {
         mut relay: Relay,
         mut control: watch::Receiver<Controls>,
     ) -> String {
+        if !(self.valid)() {
+            return "pairing_changed".into();
+        }
         let (tx, mut mic) = mpsc::channel(2);
         let Ok(_mic) = Mic::start(self.platform, tx) else {
             return "No microphone".into();
@@ -261,7 +289,7 @@ impl Request<'_> {
                     let speaking=audio.speaking(now);
                     let samples=mic_frame(&mut input,controls.muted || speaking);
                     if speaking || samples.iter().any(|s|s.unsigned_abs()>1000){active=now;}
-                    if media.send_audio(&samples).await.is_none(){return "Media disconnected".into()}
+                    if media.send_audio(&samples,self.valid).await.is_none(){return "Media disconnected".into()}
                     let stale=last_picture.elapsed()>=Duration::from_secs(2);
                     if (relay.needs_key() || media.needs_keyframe() || stale) && media.request_keyframe().await.is_none(){return "Media disconnected".into()}
                     let video=if !stale && relay.live(){VideoState::Live}else if start.elapsed()<Duration::from_secs(2){VideoState::Starting}else{VideoState::Unavailable};
@@ -313,7 +341,7 @@ fn mic_frame(input: &mut VecDeque<i16>, gated: bool) -> [i16; 480] {
 }
 #[derive(Default)]
 struct Audio {
-    pending: VecDeque<i16>,
+    pending: muse_rtc::Playout,
     drop_until: Option<Instant>,
     quiet_since: Option<Instant>,
     tail: Option<Instant>,
@@ -341,16 +369,10 @@ impl Audio {
             }
             self.drop_until = None;
         }
-        self.pending.extend(samples);
-        let excess = self.pending.len().saturating_sub(9600);
-        self.pending.drain(..excess);
+        self.pending.push(samples);
     }
     fn next(&mut self, now: Instant) -> Vec<u8> {
-        let bytes: Vec<_> = self
-            .pending
-            .drain(..self.pending.len().min(480))
-            .flat_map(i16::to_le_bytes)
-            .collect();
+        let bytes = self.pending.tick();
         if !bytes.is_empty() && pcm_rms(&bytes) > AUDIBLE_RMS {
             self.tail = Some(now + TICK + SETTLE);
         }

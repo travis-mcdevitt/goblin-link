@@ -1,0 +1,126 @@
+"""Run from the ignored SDL smoke test in the isolated container, without a real daemon."""
+import asyncio
+import json
+import os
+import re
+from pathlib import Path
+import struct
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SIM = ROOT / "target/live-sim"
+EXAMPLES = json.loads((ROOT / "docs/ipc-examples.json").read_text())["methods"]
+PICTURE = (ROOT / "crates/goblin-ui/src/probe.h264").read_bytes()
+
+
+async def exercise(directory, enabled):
+    control = directory / "active"
+    frames = directory / ".video-c-1.sock"
+    keys = directory / "keys"
+    os.mkfifo(keys)
+    pressed = asyncio.Queue()
+    ready = asyncio.Event()
+    live = asyncio.Event()
+    failed = asyncio.get_running_loop().create_future()
+
+    async def ipc(reader, writer):
+        try:
+            while line := await reader.readline():
+                msg = json.loads(line)
+                method = msg["method"]
+                reply = EXAMPLES.get(method, {}).get("result", {})
+                if method == "requests.list":
+                    reply = {"items": []}
+                if method == "settings.get":
+                    reply = {"values": {"voice.live_video": enabled}}
+                if method.startswith("voice."):
+                    await pressed.put((method, msg["params"]))
+                writer.write(json.dumps({"id": msg["id"], "ok": True, "result": reply}).encode() + b"\n")
+                if method == "voice.call_start":
+                    data = {"state": "speaking", "muted": False, "seconds": 1.0}
+                    writer.write(json.dumps({"seq": 4412, "event": "voice.call", "data": data}).encode() + b"\n")
+                await writer.drain()
+                if method == "settings.get":
+                    ready.set()
+        except (ConnectionError, BrokenPipeError):
+            pass
+        finally:
+            writer.close()
+
+    async def video(reader, writer):
+        try:
+            assert enabled, "video connected without opt-in"
+            assert await reader.readexactly(1) == b"R"
+            for i in range(160):
+                writer.write(struct.pack(">I", len(PICTURE)) + PICTURE)
+                await writer.drain()
+                if i == 4:
+                    assert await reader.readexactly(1) == b"L"
+                    live.set()
+                await asyncio.sleep(.04)
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    async def checked(callback, reader, writer):
+        try:
+            await callback(reader, writer)
+        except Exception as exc:
+            if not failed.done():
+                failed.set_exception(exc)
+
+    async with (
+        await asyncio.start_unix_server(lambda r, w: asyncio.create_task(checked(ipc, r, w)), control),
+        await asyncio.start_unix_server(lambda r, w: asyncio.create_task(checked(video, r, w)), frames),
+    ):
+        env = dict(os.environ, GOBLIN_UI_STATS="1", SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software",
+                   SDL_AUDIODRIVER="dummy", GOBLIN_UI_INPUT_FIFO=str(keys),
+                   LD_LIBRARY_PATH=str(SIM / "sdl"), PATH=f"{SIM}:/usr/bin:/bin")
+        app = await asyncio.create_subprocess_exec(
+            str(ROOT / "target/debug/goblin-ui"), "--live", "--socket", str(control),
+            "--size", "1024x768", env=env, cwd=ROOT, stderr=asyncio.subprocess.PIPE)
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            await asyncio.sleep(.6)
+            with open(keys, "w", buffering=1) as keys_out:
+                print("f2", file=keys_out)
+                method, params = await asyncio.wait_for(pressed.get(), 2)
+                assert method == "voice.call_start" and params.get("video") is (True if enabled else None)
+                if enabled:
+                    await asyncio.wait_for(live.wait(), 4)
+                    await asyncio.sleep(4.5)
+                await asyncio.sleep(.6)
+                for key, expected in [("f1", "voice.call_mute"), ("b", "voice.barge_in"), ("f2", "voice.call_end")]:
+                    started = time.monotonic()
+                    print(key, file=keys_out)
+                    method, params = await asyncio.wait_for(pressed.get(), 1)
+                    assert method == expected, method
+                    if key == "f1":
+                        assert params["muted"] is True
+                    print(f"video {enabled} {key} to IPC {(time.monotonic() - started)*1000:.1f} ms")
+                print("quit", file=keys_out)
+                assert await asyncio.wait_for(app.wait(), 1) == 0
+                stats = (await app.stderr.read()).decode()
+                if enabled:
+                    copies = re.search(r"stats: video copies ([0-9]+)", stats)
+                    assert copies and int(copies[1]) >= 60, stats
+                    print(copies[0])
+                if failed.done():
+                    failed.result()
+        finally:
+            if app.returncode is None:
+                app.kill()
+                await app.wait()
+                print((await app.stderr.read()).decode())
+
+
+async def main():
+    for enabled in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            await exercise(Path(tmp), enabled)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

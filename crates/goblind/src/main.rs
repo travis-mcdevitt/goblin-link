@@ -210,7 +210,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     // The IPC socket and the active-profile symlink.
     #[cfg(feature = "live-video")]
-    let _ = state.video_socket.set(paths.runtime_dir.join("video.sock"));
+    let _ = state.video_runtime.set(paths.runtime_dir.clone());
     let socket = goblin_ipc::paths::socket_path(&paths.runtime_dir, &active)
         .map_err(|e| format!("socket path: {e}"))?;
     let handler = Arc::new(DaemonHandler::new(state.clone()));

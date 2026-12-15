@@ -168,7 +168,7 @@ pub fn method_examples() -> Vec<Example> {
         (
             "voice.call_start",
             json!({"chat": "main", "video": true}),
-            json!({"call": "call-1"}),
+            json!({"call": "c-1"}),
         ),
         ("voice.call_end", empty(), json!({"reason": "user"})),
         ("voice.call_mute", json!({"muted": true}), empty()),

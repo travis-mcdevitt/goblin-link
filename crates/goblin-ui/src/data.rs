@@ -509,6 +509,10 @@ pub trait DataProvider {
         false
     }
     #[cfg(feature = "live-video")]
+    fn video_active(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "live-video")]
     fn video_failed(&mut self) {}
     /// Why the last call ended (taken once).
     fn take_call_end(&mut self) -> Option<String> {

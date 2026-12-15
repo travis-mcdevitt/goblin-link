@@ -162,11 +162,21 @@ impl Link {
             version: device.version,
             commands: json!({}),
         };
-        let session = LinkSession::connect(config, Arc::new(RefuseCommands))
-            .await
-            .map_err(|e| format!("No voice connection ({e})"))?;
+        let connect = LinkSession::connect(config, Arc::new(RefuseCommands));
+        #[cfg(not(feature = "live-video"))]
+        let session = connect.await;
         #[cfg(feature = "live-video")]
         let mut cmds = cmds;
+        #[cfg(feature = "live-video")]
+        let (session, muted) = if observer.video_path().is_some() {
+            let Some(result) = crate::call::rtc::dial(connect, &mut cmds).await else {
+                return Ok("local_end".into());
+            };
+            result
+        } else {
+            (connect.await, false)
+        };
+        let session = session.map_err(|e| format!("No voice connection ({e})"))?;
         #[cfg(feature = "live-video")]
         if observer.video_path().is_some() {
             let valid = || {
@@ -182,7 +192,7 @@ impl Link {
                 observer: observer.as_ref(),
                 valid: &valid,
             };
-            if let Some(reason) = request.run(&mut cmds).await {
+            if let Some(reason) = request.run(&mut cmds, muted).await {
                 session.request_stop();
                 return Ok(reason);
             }

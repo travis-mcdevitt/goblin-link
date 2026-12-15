@@ -80,7 +80,7 @@ enum Pending {
     /// `chat.stop`.
     Stop,
     /// `voice.call_start`.
-    CallStart,
+    CallStart(bool),
     /// A send; carries the index of the optimistic local turn.
     Send(String),
 }
@@ -772,7 +772,16 @@ impl LiveProvider {
                     }
                 }
             }
-            Pending::CallStart => {
+            Pending::CallStart(_video) => {
+                #[cfg(feature = "live-video")]
+                if ok && _video && self.call.is_some() {
+                    self.video = value
+                        .get("call")
+                        .and_then(|id| {
+                            goblin_ipc::paths::video_path(self.socket.parent()?, id.as_str()?)
+                        })
+                        .and_then(crate::live_video::Receiver::start);
+                }
                 if !ok {
                     self.call = None;
                     #[cfg(feature = "live-video")]
@@ -828,6 +837,7 @@ impl LiveProvider {
     /// conversation, side chats, inbox, command log and what Muse was doing. Each profile is
     /// another account; none of one may stay on screen under another's name.
     fn forget_profile(&mut self) {
+        self.settings.remove("voice.live_video");
         #[cfg(feature = "live-video")]
         {
             self.video = None;
@@ -1391,6 +1401,10 @@ impl DataProvider for LiveProvider {
         self.video.as_ref()?.frame()
     }
     #[cfg(feature = "live-video")]
+    fn video_active(&self) -> bool {
+        self.video.is_some()
+    }
+    #[cfg(feature = "live-video")]
     fn video_failed(&mut self) {
         self.video = None;
     }
@@ -1410,13 +1424,7 @@ impl DataProvider for LiveProvider {
             video,
             chat: Some(self.active.clone()),
         };
-        self.request(params, Pending::CallStart)?;
-        #[cfg(feature = "live-video")]
-        {
-            self.video = video.and_then(|_| {
-                crate::live_video::Receiver::start(self.socket.with_file_name("video.sock"))
-            });
-        }
+        self.request(params, Pending::CallStart(video == Some(true)))?;
         self.call = Some(crate::data::CallView {
             phase: crate::data::CallPhase::Connecting,
             muted: false,

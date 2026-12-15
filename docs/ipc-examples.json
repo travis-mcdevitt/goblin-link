@@ -303,7 +303,7 @@
         "video": true
       },
       "result": {
-        "call": "call-1"
+        "call": "c-1"
       }
     },
     "voice.call_end": {

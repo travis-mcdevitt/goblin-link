@@ -80,7 +80,21 @@ fn now_unix() -> u64 {
 /// Connects one session for `config`, registers, serves it until it ends or
 /// shutdown is requested, and returns how it ended. Used by the production loop
 /// and, with a simulated-VM config, by the integration tests.
-pub async fn run_one_session(state: &Arc<DaemonState>, mut config: SessionConfig) -> Outcome {
+pub async fn run_one_session(state: &Arc<DaemonState>, config: SessionConfig) -> Outcome {
+    serve_session(
+        state,
+        config,
+        #[cfg(feature = "live-video")]
+        None,
+    )
+    .await
+}
+
+async fn serve_session(
+    state: &Arc<DaemonState>,
+    mut config: SessionConfig,
+    #[cfg(feature = "live-video")] binding: Option<crate::call::rtc::Binding>,
+) -> Outcome {
     config.device = state.device();
     // The shared command list also goes to Hermes. Only Muse has a device guide.
     if let Some(commands) = config.device.commands.as_object_mut() {
@@ -94,12 +108,6 @@ pub async fn run_one_session(state: &Arc<DaemonState>, mut config: SessionConfig
     config.register_device = true;
     // Kept so a call can open its own voice session to the same VM.
     let kept = config.clone();
-    #[cfg(feature = "live-video")]
-    let binding = state
-        .profiles
-        .profile(&state.active())
-        .ok()
-        .and_then(|profile| crate::call::rtc::Binding::at(profile.dir().join("pairing.json")));
 
     state.set_link_state(LinkState::Connecting, None);
     let runner = Arc::new(DaemonRunner::new(state.clone()));
@@ -235,6 +243,10 @@ pub async fn run(state: Arc<DaemonState>) {
             }
         };
 
+        // Carry the pairing stamp through discovery. A replacement during a
+        // network wait must never give the previous session a new owner.
+        #[cfg(feature = "live-video")]
+        let binding = crate::call::rtc::Binding::at(profile.dir().join("pairing.json"));
         let (api_root, noise_host) = servers(&pairing);
         let access = pairing.access_token.expose().to_owned();
         let vms = match api::fetch_vms(&access, &api_root).await {
@@ -281,7 +293,13 @@ pub async fn run(state: Arc<DaemonState>) {
             state.device(),
         );
         let started = Instant::now();
-        let outcome = run_one_session(&state, config).await;
+        let outcome = serve_session(
+            &state,
+            config,
+            #[cfg(feature = "live-video")]
+            binding,
+        )
+        .await;
         let lasted = started.elapsed().as_secs_f64();
 
         match outcome {

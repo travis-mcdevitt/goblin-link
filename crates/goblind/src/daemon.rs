@@ -112,7 +112,7 @@ pub struct DaemonState {
     agent: RwLock<Option<Link>>,
     /// Set by the daemon, never supplied by a client.
     #[cfg(feature = "live-video")]
-    pub video_socket: std::sync::OnceLock<std::path::PathBuf>,
+    pub video_runtime: std::sync::OnceLock<std::path::PathBuf>,
     #[cfg(feature = "live-video")]
     direct_call: std::sync::atomic::AtomicBool,
     main_unread: AtomicU64,
@@ -1261,7 +1261,7 @@ pub fn build_state(
         link: RwLock::new(LinkStatus::default()),
         agent: RwLock::new(None),
         #[cfg(feature = "live-video")]
-        video_socket: std::sync::OnceLock::new(),
+        video_runtime: std::sync::OnceLock::new(),
         #[cfg(feature = "live-video")]
         direct_call: std::sync::atomic::AtomicBool::new(false),
         main_unread: AtomicU64::new(0),
@@ -4608,6 +4608,7 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
             #[cfg(feature = "live-video")]
             let path = if p.video == Some(true)
                 && matches!(link, Link::Muse(_))
+                && state.link_status().state == LinkState::Online
                 && !state.switch_pending()
                 && state
                     .settings
@@ -4617,7 +4618,10 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
                     .ok()
                     .is_some_and(|m| m.get("voice.live_video") == Some(&Value::Bool(true)))
             {
-                state.video_socket.get().cloned()
+                state
+                    .video_runtime
+                    .get()
+                    .and_then(|dir| goblin_ipc::paths::video_path(dir, &id))
             } else {
                 None
             };
@@ -4644,8 +4648,28 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
                         &greeting,
                     )
                     .await;
+                let finish = |reason: &str| {
+                    log::info!("call {call_id} ended: {reason}");
+                    let mut slot = st.call.lock().unwrap();
+                    slot.take();
+                    let _ = st.bus.publish(&Event::VoiceCall(VoiceCallEvent {
+                        video: None,
+                        state: CallState::Ended,
+                        reason: Some(reason.to_owned()),
+                        muted: false,
+                        seconds: 0.0,
+                    }));
+                };
+                // History is a separate network request. It must not hold open a direct call.
                 #[cfg(feature = "live-video")]
-                st.direct_call.store(false, Ordering::Release);
+                let direct = st.direct_call.swap(false, Ordering::AcqRel);
+                #[cfg(not(feature = "live-video"))]
+                let direct = false;
+                if direct {
+                    finish(match &call {
+                        Ok(r) | Err(r) => r,
+                    });
+                }
                 let reason = match call {
                     Ok(r) => {
                         // What was said during the call is in Muse's history: bring it into
@@ -4674,15 +4698,9 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
                     }
                     Err(why) => why,
                 };
-                log::info!("call {call_id} ended: {reason}");
-                st.call.lock().unwrap().take();
-                let _ = st.bus.publish(&Event::VoiceCall(VoiceCallEvent {
-                    video: None,
-                    state: CallState::Ended,
-                    reason: Some(reason),
-                    muted: false,
-                    seconds: 0.0,
-                }));
+                if !direct {
+                    finish(&reason);
+                }
             });
             reply(&VoiceCallStartResult { call: id })
         }

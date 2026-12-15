@@ -274,3 +274,73 @@ async fn paced_decode() {
     assert!(delays.len() >= 1485);
     assert!(p95 <= 120_000);
 }
+
+// Run alone in the throwaway container. Include FFmpeg as well as the UI worker.
+fn rss_kib() -> u64 {
+    let mut pids = vec![std::process::id()];
+    let mut total = 0;
+    while let Some(pid) = pids.pop() {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let rss = status.lines().find(|s| s.starts_with("VmRSS:")).unwrap();
+        total += rss
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+        pids.extend(
+            children
+                .split_whitespace()
+                .map(|s| s.parse::<u32>().unwrap()),
+        );
+    }
+    total
+}
+
+#[tokio::test]
+#[ignore = "10 minute memory check, explicit isolated invocation only"]
+async fn decoder_soak() {
+    let decoder = Decoder::check(Path::new(FFMPEG)).await.unwrap();
+    let units = generate("448x768", "125").await;
+    let (mut sender, mut view, worker) = start(decoder).await;
+    let mut baseline = 0;
+    let mut peak = 0;
+    let mut frames = 0;
+    let start = Instant::now();
+    for i in 0..15251 {
+        sleep_until(start + Duration::from_millis(i as u64 * 40)).await;
+        send(&mut sender, &units[i % units.len()]).await;
+        if view.has_changed().unwrap() {
+            assert!(matches!(*view.borrow_and_update(), View::Live(_)));
+            frames += 1;
+        }
+        if i >= 250 && i % 250 == 0 {
+            let rss = rss_kib();
+            if i == 250 {
+                baseline = rss
+            }
+            peak = peak.max(rss);
+            if (i - 250) % 1500 == 0 {
+                eprintln!(
+                    "{} s after warmup, {rss} KiB RSS, {frames} pictures",
+                    (i - 250) / 25
+                );
+            }
+        }
+    }
+    worker.abort();
+    eprintln!("Combined peak RSS growth {} KiB", peak - baseline);
+    assert!(peak - baseline < 5120);
+    assert!(frames >= 15098);
+}
+
+#[test]
+#[ignore = "requires the synthetic simulator, desktop SDL and a live-video UI build"]
+fn sdl_smoke() {
+    assert!(std::process::Command::new("python3")
+        .args(["-B", "../../tools/sim-live-display.py"])
+        .status()
+        .unwrap()
+        .success());
+}

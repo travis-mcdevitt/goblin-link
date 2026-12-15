@@ -138,7 +138,7 @@ subscribed to `voice`), `voice.note {note, state: "recording"|"sending"|"sent"|"
 Video is absent for ordinary calls. The experimental build requires both
 `voice.live_video` on the current profile and `video: true` on this request.
 The event can report `starting`, `live` or `unavailable`. A local client first
-checks its decoder, then connects to `video.sock` in the daemon runtime directory
+checks its decoder, then connects to `.video-<call>.sock` (using the returned `c-<digits>` call ID) in the daemon runtime directory
 and writes ASCII R. Each incoming picture is a big-endian u32 length and one
 Annex B H.264 access unit (at most 256 KiB). The client writes L on display,
 K to request a keyframe and closes the stream to stop video. This socket carries
