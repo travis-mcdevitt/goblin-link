@@ -44,4 +44,4 @@ muse-link = { path = "../muse-link", features = ["testsupport"] }
 hermes-link = { path = "../hermes-link", features = ["testsupport"] }
 goblin-ipc = { path = "../goblin-ipc", features = ["server", "client", "blocking"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "net", "sync", "time", "io-util", "signal"] }

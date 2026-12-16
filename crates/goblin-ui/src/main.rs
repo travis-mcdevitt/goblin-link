@@ -234,7 +234,7 @@ fn run_sdl(opts: Options) -> Result<(), String> {
     #[cfg(feature = "live-video")]
     let mut video_texture = None;
     #[cfg(feature = "live-video")]
-    let mut video_copies = 0u64;
+    let (mut video_copies, mut video_uploads) = (0u64, 0u64);
     let mut texture = texture_creator
         .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ABGR8888, w, h)
         .map_err(|e| e.to_string())?;
@@ -331,8 +331,8 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                 (st_sprite_frames, st_fresh, st_fell_back) = (0, 0, 0);
                 #[cfg(feature = "live-video")]
                 if video_copies > 0 {
-                    eprintln!("stats: video copies {video_copies}");
-                    video_copies = 0;
+                    eprintln!("stats: video copies {video_copies} uploads {video_uploads}");
+                    (video_copies, video_uploads) = (0, 0);
                 }
                 st_phase = [0.0; 7];
                 (st_ms_sum, st_ms_max) = (0.0, 0.0);
@@ -543,7 +543,7 @@ fn run_sdl(opts: Options) -> Result<(), String> {
             }
             #[cfg(feature = "live-video")]
             if let Some(picture) = app.video_frame() {
-                if !show_picture(
+                match show_picture(
                     &mut sdl_canvas,
                     &texture_creator,
                     &mut video_texture,
@@ -551,9 +551,12 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                     w,
                     h,
                 ) {
-                    app.video_failed();
-                } else if stats_on {
-                    video_copies = video_copies.saturating_add(1);
+                    None => app.video_failed(),
+                    Some(uploaded) if stats_on => {
+                        video_copies = video_copies.saturating_add(1);
+                        video_uploads = video_uploads.saturating_add(u64::from(uploaded));
+                    }
+                    Some(_) => {}
                 }
             } else {
                 video_texture = None;
@@ -998,14 +1001,23 @@ mod platform_input_tests {
 }
 
 #[cfg(feature = "live-video")]
+struct VideoTexture<'a> {
+    texture: sdl2::render::Texture<'a>,
+    // A ring or control can redraw several times during one decoded frame.
+    // Remember its identity without keeping its pixel buffer alive.
+    uploaded: std::sync::Weak<goblin_ui::live_video::Frame>,
+}
+
+/// A successful copy reports whether it needed a new upload.
+#[cfg(feature = "live-video")]
 fn show_picture<'a>(
     canvas: &mut sdl2::render::WindowCanvas,
     creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
-    slot: &mut Option<sdl2::render::Texture<'a>>,
-    frame: &goblin_ui::live_video::Frame,
+    slot: &mut Option<VideoTexture<'a>>,
+    frame: &std::sync::Arc<goblin_ui::live_video::Frame>,
     width: u32,
     height: u32,
-) -> bool {
+) -> Option<bool> {
     use sdl2::pixels::PixelFormatEnum::{IYUV, RGB24};
     let (w, h) = frame.size();
     // Keep the native call controls and status pill in the side margins.
@@ -1020,7 +1032,7 @@ fn show_picture<'a>(
     );
     let same = slot
         .as_ref()
-        .map(|t| t.query())
+        .map(|t| t.texture.query())
         .filter(|q| q.width == w as u32 && q.height == h as u32);
     let rgb = same.as_ref().is_some_and(|q| q.format == RGB24);
     for format in [IYUV, RGB24] {
@@ -1030,18 +1042,32 @@ fn show_picture<'a>(
         if !same.as_ref().is_some_and(|q| q.format == format) {
             *slot = creator
                 .create_texture_streaming(format, w as u32, h as u32)
-                .ok();
+                .ok()
+                .map(|texture| VideoTexture {
+                    texture,
+                    uploaded: std::sync::Weak::new(),
+                });
         }
-        let Some(texture) = slot else { continue };
-        let updated = if format == IYUV {
-            let (y, u, v) = frame.planes();
-            texture.update_yuv(None, y, w, u, w / 2, v, w / 2).is_ok()
-        } else {
-            texture.update(None, &frame.rgb(), w * 3).is_ok()
-        };
-        if updated && canvas.copy(texture, None, dst).is_ok() {
-            return true;
+        let Some(cached) = slot else { continue };
+        let fresh = cached.uploaded.as_ptr() != std::sync::Arc::as_ptr(frame);
+        if fresh {
+            let updated = if format == IYUV {
+                let (y, u, v) = frame.planes();
+                cached
+                    .texture
+                    .update_yuv(None, y, w, u, w / 2, v, w / 2)
+                    .is_ok()
+            } else {
+                cached.texture.update(None, &frame.rgb(), w * 3).is_ok()
+            };
+            if !updated {
+                continue;
+            }
+            cached.uploaded = std::sync::Arc::downgrade(frame);
+        }
+        if canvas.copy(&cached.texture, None, dst).is_ok() {
+            return Some(fresh);
         }
     }
-    false
+    None
 }

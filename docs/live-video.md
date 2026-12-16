@@ -36,7 +36,9 @@ The private [IPC relay](ipc.md) limits each picture to 256 KiB and 256 NALs.
 The sender holds at most eight queued pictures and a 512 KiB byte budget
 including the active write. The viewer reads one unit at a time, with a
 deadline on decoder writes. It keeps only the latest decoded frame for
-presentation. A new stream needs an IDR with SPS. The current decoder accepts
+presentation. When call controls repaint over the same picture, SDL reuses
+the texture. The UI keeps a weak reference to identify the uploaded frame.
+It drops the texture when the picture is hidden. A new stream needs an IDR with SPS. The current decoder accepts
 progressive Baseline 4:2:0, at most 768 pixels along either coded edge and
 393,216 coded pixels. Resizing needs a fresh IDR. A gap restores the avatar
 and requests a keyframe. A stuck or failed decoder gets one restart.
@@ -74,11 +76,10 @@ Keep them outside the package and out of version control.
   the normal UI input FIFO, and the repository's synthetic IPC examples.
 
 ```sh
-cargo build --locked -p goblin-ui --features live-video
+tools/test-live-call.sh
 export GOBLIN_TEST_IMAGE=python:3.12-slim
 tools/test-in-container.sh --locked -p muse-rtc -- --include-ignored --nocapture
 tools/test-in-container.sh --locked -p goblin-ui --features live-video --lib -- --ignored --nocapture real_decode_gap_and_resize
-tools/test-in-container.sh --locked -p goblin-ui --features live-video --lib -- --ignored --nocapture sdl_smoke
 tools/test-in-container.sh --locked -p goblin-ui --features live-video --lib -- --ignored --nocapture paced_decode
 tools/test-in-container.sh --locked -p goblin-ui --features live-video --lib -- --ignored --exact live_video::tests::decoder_soak --nocapture
 ```
@@ -92,3 +93,40 @@ The soak samples the test process and its verified FFmpeg child every ten
 seconds after warm-up. These are separate measurements. They do not establish
 end-to-end latency, audio driver underruns, firmware compatibility, sustained
 display rate or power use on a handheld.
+
+## Native call simulation
+
+Run `tools/test-live-call.sh` after staging FFmpeg and SDL as above. It
+builds the matching UI every time because the ordinary workspace build can
+replace it. Both checks run through the container runner. They need no
+account, audio hardware, handheld or SDK checkout.
+
+The first check covers the default setting, explicit video and a pending
+approval. The second runs the native UI at 1024 × 768 against the IPC server
+with fixture replies. The real daemon call loop, speaker worker, private
+video socket, FFmpeg and SDL run together. A synthetic peer exchanges PCM
+at 20 ms intervals and sends a moving 448 × 768 H.264 pattern at 25 fps.
+The peer pauses pictures for five seconds and resumes with an IDR. The
+test checks muted silence, resumed microphone input, speaker progress during
+the gap, loss and recovery of the live state, interruption, hang-up, cleanup
+and UI exit. It sends keys through the UI input FIFO.
+
+With `GOBLIN_UI_STATS` enabled, `video copies` counts successful SDL copies,
+including redraws. `uploads` counts those that needed new pixels. Expect
+100 to 130 uploads in the uninterrupted five-second sample and more fresh
+pictures after recovery. The test compares the p99 absolute deviation
+from a 20 ms send interval during five seconds of video and five seconds
+without new pictures. The allowed increase is 10 ms. It also checks
+interruption to microphone reopening under 100 ms and hang-up under one
+second. The fake peer bypasses the live network and codecs for audio.
+The separate SDK interop test covers encrypted media and Opus.
+
+## Brick decoder measurement
+
+A TrimUI Brick running Linux 4.9.191 and stock FFmpeg 6.1 passed the
+single-frame probe. The warm probe took about 50 ms. With synthetic
+Constrained Baseline input at 448 × 768 and approximately 1 Mbit/s, a
+paced minute produced all 1,500 frames. FFmpeg used 23.2 CPU seconds
+and reported 15,000 KiB peak RSS. The output went to a byte counter.
+This measured only decoding. The handheld still needs a full display,
+audio, sustained thermal and power check before enabling the feature.

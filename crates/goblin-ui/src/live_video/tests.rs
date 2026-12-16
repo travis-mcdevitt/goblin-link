@@ -4,7 +4,9 @@ use super::{
     *,
 };
 use std::{os::unix::fs::PermissionsExt, path::Path};
-const FFMPEG: &str = "../../target/live-sim/ffmpeg";
+#[path = "../../../../tools/live_video_pattern.rs"]
+mod pattern;
+use pattern::{generate, FFMPEG};
 
 #[test]
 fn annex_bounds() {
@@ -109,64 +111,6 @@ async fn blocked_child_is_stopped_and_cancellation_does_not_wait() {
         .unwrap()
         .unwrap_err()
         .is_cancelled());
-}
-
-async fn generate(size: &str, n: &str) -> Vec<Vec<u8>> {
-    let out = tokio::process::Command::new(FFMPEG)
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("testsrc2=size={size}:rate=25"),
-            "-frames:v",
-            n,
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-threads",
-            "1",
-            "-preset",
-            "veryfast",
-            "-profile:v",
-            "baseline",
-            "-tune",
-            "zerolatency",
-            "-g",
-            "25",
-            "-b:v",
-            "1M",
-            "-maxrate",
-            "1M",
-            "-bufsize",
-            "1M",
-            "-x264-params",
-            "aud=1:slice-max-size=900",
-            "-f",
-            "h264",
-            "pipe:1",
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let mut starts = out
-        .stdout
-        .windows(5)
-        .enumerate()
-        .filter_map(|(i, nal)| (nal == [0, 0, 0, 1, 9]).then_some(i))
-        .collect::<Vec<_>>();
-    starts.push(out.stdout.len());
-    starts
-        .windows(2)
-        .map(|w| out.stdout[w[0]..w[1]].to_vec())
-        .collect()
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+mod av;
 use super::*;
 use std::sync::Mutex;
 
@@ -230,21 +231,10 @@ impl CallObserver for Observe {
     }
 }
 
-#[tokio::test]
-async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() {
+fn recording_speaker(output: &std::path::Path) -> Output {
     use std::process::{Command, Stdio};
-    use tokio::{io::AsyncWriteExt, net::UnixStream};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("video.sock");
-    let (result, display) = tokio::join!(Relay::open(&path), async {
-        let mut viewer = UnixStream::connect(&path).await.unwrap();
-        viewer.write_u8(b'R').await.unwrap();
-        viewer
-    });
-    let relay = result.unwrap();
-    let output = dir.path().join("pcm");
-    let target = output.clone();
-    let speaker = Output(Some(Speaker::with_spawn(move || {
+    let target = output.to_owned();
+    Output(Some(Speaker::with_spawn(move || {
         let sink = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -255,7 +245,22 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
             .stdout(sink)
             .spawn()
             .ok()
-    })));
+    })))
+}
+
+#[tokio::test]
+async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() {
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("video.sock");
+    let (result, display) = tokio::join!(Relay::open(&path), async {
+        let mut viewer = UnixStream::connect(&path).await.unwrap();
+        viewer.write_u8(b'R').await.unwrap();
+        viewer
+    });
+    let relay = result.unwrap();
+    let output = dir.path().join("pcm");
+    let speaker = recording_speaker(&output);
     let (tx, mut cmds) = mpsc::channel(4);
     let signal = Fake {
         case: "success",

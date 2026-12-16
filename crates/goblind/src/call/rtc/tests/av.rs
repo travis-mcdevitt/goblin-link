@@ -1,0 +1,317 @@
+//! Drive the native UI and daemon pump together. Only the peer, IPC data,
+//! microphone and final speaker sink are synthetic.
+use super::*;
+use goblin_ipc::{
+    server::{ClientInfo, EventBus, Handler, Server},
+    types::{CallState, IpcError, VoiceCallEvent},
+    Method,
+};
+use std::{io::Write, path::Path, process::Stdio, sync::Arc};
+use tokio::{process::Command, sync::Notify, time::sleep};
+
+struct Fixture {
+    examples: Value,
+    bus: Arc<EventBus>,
+    ready: Notify,
+    start: Notify,
+    commands: mpsc::Sender<CallCmd>,
+    states: Mutex<Vec<VideoState>>,
+}
+
+impl Handler for Fixture {
+    async fn handle(&self, _: ClientInfo, method: Method) -> Result<Value, IpcError> {
+        let name = method.name();
+        let cmd = match method {
+            Method::Hello(_) => {
+                let mut hello = self.examples["methods"]["hello"]["result"].clone();
+                hello["run_id"] = json!(self.bus.run_id());
+                return Ok(hello);
+            }
+            Method::RequestsList(_) => return Ok(json!({"items":[]})),
+            Method::SettingsGet(_) => {
+                self.ready.notify_one();
+                return Ok(json!({"values":{"voice.live_video":true}}));
+            }
+            Method::VoiceCallStart(params) => {
+                assert_eq!(
+                    params.video,
+                    Some(true),
+                    "build the live-video UI with tools/test-live-call.sh"
+                );
+                self.start.notify_one();
+                None
+            }
+            Method::VoiceCallMute(params) => Some(CallCmd::Mute(params.muted)),
+            Method::VoiceBargeIn(_) => Some(CallCmd::BargeIn),
+            Method::VoiceCallEnd(_) => Some(CallCmd::End),
+            _ => None,
+        };
+        if let Some(cmd) = cmd {
+            self.commands.send(cmd).await.unwrap();
+        }
+        Ok(self.examples["methods"][name]["result"].clone())
+    }
+}
+
+impl CallObserver for Fixture {
+    fn video(&self, state: VideoState) {
+        let mut states = self.states.lock().unwrap();
+        if states.last() != Some(&state) {
+            states.push(state);
+        }
+    }
+    fn phase(&self, phase: Phase, muted: bool, seconds: f64) {
+        let state = match phase {
+            Phase::Speaking => CallState::Speaking,
+            Phase::Listening => CallState::Listening,
+            _ => panic!("unexpected media phase"),
+        };
+        self.bus
+            .publish(&goblin_ipc::Event::VoiceCall(VoiceCallEvent {
+                state,
+                muted,
+                seconds,
+                reason: None,
+                video: self.states.lock().unwrap().last().copied(),
+            }))
+            .unwrap();
+    }
+}
+
+#[path = "../../../../../../tools/live_video_pattern.rs"]
+mod pattern;
+
+#[tokio::test]
+#[ignore = "requires the live-video UI, SDL and FFmpeg under target/live-sim"]
+async fn native_call() {
+    timeout(Duration::from_secs(30), exercise())
+        .await
+        .expect("native call timed out");
+}
+
+async fn exercise() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = Path::new("../../target").canonicalize().unwrap();
+    let sim = target.join("live-sim");
+    // Repeat one second starting at an IDR so the gap ends on a keyframe.
+    let frames = pattern::generate("448x768", "25").await;
+    assert_eq!(frames.len(), 25);
+    let keys = root.join("keys");
+    assert!(Command::new("mkfifo")
+        .arg(&keys)
+        .status()
+        .await
+        .unwrap()
+        .success());
+    // Opening both ends keeps the test from blocking if the UI fails to start.
+    let mut input = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&keys)
+        .unwrap();
+    let socket = root.join("active");
+    let (tx, mut cmds) = mpsc::channel(4);
+    let fixture = Arc::new(Fixture {
+        examples: goblin_ipc::examples::generate(),
+        bus: Arc::new(EventBus::new("synthetic")),
+        ready: Notify::new(),
+        start: Notify::new(),
+        commands: tx.clone(),
+        states: Mutex::new(Vec::new()),
+    });
+    let server = Server::bind(
+        &socket,
+        fixture.clone(),
+        fixture.bus.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(server.run(async {
+        let _ = shutdown.await;
+    }));
+    let mut app = Command::new(target.join("debug/goblin-ui"))
+        .args(["--live", "--size", "1024x768", "--socket"])
+        .arg(&socket)
+        .env("GOBLIN_UI_STATS", "1")
+        .env("GOBLIN_UI_INPUT_FIFO", &keys)
+        .env("SDL_VIDEODRIVER", "dummy")
+        .env("SDL_RENDER_DRIVER", "software")
+        .env("SDL_AUDIODRIVER", "dummy")
+        .env("LD_LIBRARY_PATH", sim.join("sdl"))
+        .env("PATH", &sim)
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::select! {
+        _ = fixture.ready.notified() => {}
+        result = app.wait() => panic!("UI exited during startup: {result:?}"),
+    }
+    sleep(Duration::from_millis(600)).await;
+    writeln!(input, "f2").unwrap();
+    fixture.start.notified().await;
+    let call_id = fixture.examples["methods"]["voice.call_start"]["result"]["call"]
+        .as_str()
+        .unwrap();
+    let video = goblin_ipc::paths::video_path(root, call_id).unwrap();
+    let sink = root.join("speaker.pcm");
+    let speaker = recording_speaker(&sink);
+    let signal = Fake {
+        case: "success",
+        calls: Mutex::new(vec![]),
+        tx,
+    };
+    let call = Call {
+        signal: &signal,
+        device: "local",
+        thread: Some("test"),
+        valid: &|| true,
+        limit: Duration::from_secs(1),
+    };
+    let (mic_tx, mic) = mpsc::channel(2);
+    let (sent, outgoing) = mpsc::channel(8);
+    let (inbound, events) = mpsc::channel(8);
+    let peer = SyntheticPeer {
+        events,
+        mic: mic_tx,
+        sent,
+    };
+    let observer = &*fixture;
+    let session = call.drive(
+        &mut cmds,
+        false,
+        async { Relay::open(&video).await.ok() },
+        |relay, _, _, control| async move {
+            Some(pump(peer, relay, control, mic, speaker, observer, &|| true).await)
+        },
+    );
+    let controls = drive_controls(&mut input, &sink, &frames, inbound, outgoing);
+    let (reason, end) = tokio::join!(session, controls);
+    assert_eq!(reason.as_deref(), Some("local_end"));
+    println!("F2 to media stop: {:?}", end.elapsed());
+    assert!(end.elapsed() < Duration::from_secs(1));
+    assert!(!video.exists());
+    assert_eq!(*signal.calls.lock().unwrap(), [ENDPOINT, JOIN, END]);
+    use VideoState::*;
+    assert_eq!(
+        *fixture.states.lock().unwrap(),
+        [Starting, Live, Unavailable, Live]
+    );
+    writeln!(input, "quit").unwrap();
+    let output = timeout(Duration::from_secs(1), app.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    let uploads: Vec<_> = log
+        .lines()
+        .filter(|l| l.starts_with("stats: video copies "))
+        .map(|l| {
+            l.split_once(" uploads ")
+                .unwrap()
+                .1
+                .parse::<usize>()
+                .unwrap()
+        })
+        .collect();
+    println!("Distinct uploads per five seconds: {uploads:?}");
+    // Allow startup in the first window. The second is uninterrupted video.
+    assert!(
+        uploads.get(1).is_some_and(|n| (100..=130).contains(n)),
+        "{log}"
+    );
+    // Require a fresh batch after the missing-video window, even if that
+    // window contributed no copies to the log.
+    assert!(uploads.iter().skip(2).any(|n| *n >= 70), "{log}");
+}
+
+fn jitter(samples: &mut [Duration]) -> Duration {
+    samples.sort_unstable();
+    samples[(samples.len() * 99).div_ceil(100) - 1]
+}
+
+async fn drive_controls(
+    input: &mut std::fs::File,
+    sink: &Path,
+    frames: &[Vec<u8>],
+    inbound: mpsc::Sender<Event>,
+    mut outgoing: mpsc::Receiver<bool>,
+) -> Instant {
+    let mut last = Instant::now();
+    let mut playing = Vec::new();
+    let mut gap = Vec::new();
+    let mut tick = 0;
+    let mut interrupted = None;
+    let mut bytes_at_gap = 0;
+    let mut after_flush = None;
+    while let Some(audible) = outgoing.recv().await {
+        let now = Instant::now();
+        let interval = now.duration_since(last);
+        let error = interval.max(TICK) - interval.min(TICK);
+        last = now;
+        match tick {
+            250..500 => playing.push(error),
+            500..750 => gap.push(error),
+            _ => {}
+        }
+        // The same 20 ms clock drives the audio and 25 fps peer fixture.
+        if tick & 1 == 0 && !(500..750).contains(&tick) {
+            let i = (tick / 2) % frames.len();
+            inbound
+                .send(Event::Video(muse_rtc::video::Unit {
+                    bytes: frames[i].clone(),
+                    idr: i == 0,
+                }))
+                .await
+                .unwrap();
+        }
+        if tick >= 125 {
+            inbound.send(Event::Audio(vec![5000; 480])).await.unwrap();
+        }
+        match tick {
+            30..=74 | 108..=124 => assert!(audible),
+            75 | 100 => writeln!(input, "f1").unwrap(),
+            83..=99 | 135..=499 => assert!(!audible),
+            500 => bytes_at_gap = sink.metadata().unwrap().len(),
+            749 => {
+                let bytes = sink.metadata().unwrap().len() - bytes_at_gap;
+                assert!(bytes >= 247 * 960, "speaker stalled during gap: {bytes}");
+                println!("Speaker frames during video gap: {}", bytes / 960);
+            }
+            980 => {
+                assert!(!audible);
+                interrupted = Some(Instant::now());
+                writeln!(input, "b").unwrap();
+            }
+            981..=1014 if audible && after_flush.is_none() => {
+                let latency = interrupted.unwrap().elapsed();
+                println!("B to synthetic microphone reopen: {latency:?}");
+                assert!(latency < Duration::from_millis(100));
+                after_flush = Some(sink.metadata().unwrap().len());
+            }
+            1015 => {
+                assert!(audible);
+                assert_eq!(after_flush, Some(sink.metadata().unwrap().len()));
+                let (video, audio) = (jitter(&mut playing), jitter(&mut gap));
+                println!(
+                    "Microphone tick p99 deviation with video {video:?}, during gap {audio:?}"
+                );
+                assert!(video <= audio + Duration::from_millis(10));
+                let end = Instant::now();
+                writeln!(input, "f2").unwrap();
+                // Keep both ends of the peer alive until the UI's hang-up
+                // reaches the pump. Dropping inbound would simulate link loss.
+                while outgoing.recv().await.is_some() {}
+                return end;
+            }
+            _ => {}
+        }
+        tick += 1;
+    }
+    panic!("call ended early at tick {tick}");
+}

@@ -105,12 +105,12 @@ async def exercise(directory, enabled, approval=False):
                 assert await asyncio.wait_for(app.wait(), 1) == 0
                 stats = (await app.stderr.read()).decode()
                 if enabled:
-                    copies = re.search(r"stats: video copies ([0-9]+)", stats)
+                    copies = re.search(r"stats: video copies ([0-9]+) uploads ([0-9]+)", stats)
                     if approval:
                         assert not copies, stats
                         print("Pending approval remained above video")
                     else:
-                        assert copies and int(copies[1]) >= 60, stats
+                        assert copies and 60 <= int(copies[2]) <= min(160, int(copies[1])), stats
                         print(copies[0])
                 if failed.done():
                     failed.result()
