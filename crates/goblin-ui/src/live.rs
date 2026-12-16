@@ -837,7 +837,9 @@ impl LiveProvider {
     /// conversation, side chats, inbox, command log and what Muse was doing. Each profile is
     /// another account; none of one may stay on screen under another's name.
     fn forget_profile(&mut self) {
+        // A failed save restores settings_kept, even during a profile switch.
         self.settings.remove("voice.live_video");
+        self.settings_kept.remove("voice.live_video");
         #[cfg(feature = "live-video")]
         {
             self.video = None;
@@ -996,6 +998,10 @@ impl LiveProvider {
                 self.mic_level = None;
             }
             Event::VoiceCall(c) => {
+                #[cfg(feature = "live-video")]
+                if let Some(receiver) = self.video.as_mut() {
+                    receiver.observe(c.video);
+                }
                 use crate::data::{CallPhase, CallView};
                 use goblin_ipc::types::CallState;
                 let phase = match c.state {
@@ -2585,6 +2591,27 @@ mod tests {
             assert_eq!(p.setting(crate::data::PINNED), None);
             p.restore_settings();
             assert_eq!(p.setting(crate::data::PINNED), None);
+        }
+    }
+
+    #[test]
+    fn refused_or_lost_save_cannot_restore_another_profiles_video_opt_in() {
+        for disconnected in [false, true] {
+            let mut p = LiveProvider::new("/nonexistent");
+            let mut saved = serde_json::Map::new();
+            saved.insert("voice.live_video".into(), serde_json::json!(true));
+            p.keep_settings(&saved);
+            p.pending.insert(2, Pending::SettingSaved);
+            p.switching_profile = true;
+            p.forget_profile();
+            if disconnected {
+                p.drop_client("disconnected");
+            } else {
+                let busy = goblin_ipc::IpcError::new(goblin_ipc::ErrorCode::Busy, "switching");
+                p.on_response(Response::failure(2, busy));
+            }
+            assert!(p.take_setting_error().is_some());
+            assert_eq!(p.setting("voice.live_video"), None);
         }
     }
 

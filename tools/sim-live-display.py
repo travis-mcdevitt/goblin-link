@@ -22,6 +22,8 @@ async def exercise(directory, enabled, approval=False, held=False):
     pressed = asyncio.Queue()
     ready = asyncio.Event()
     live = asyncio.Event()
+    backlog = enabled and not (held or approval)
+    cleared = asyncio.Event()
     failed = asyncio.get_running_loop().create_future()
 
     async def ipc(reader, writer):
@@ -50,6 +52,18 @@ async def exercise(directory, enabled, approval=False, held=False):
                         event = {"seq": 4412 + i, "event": "voice.call", "data": data}
                         writer.write(json.dumps(event).encode() + b"\n")
                         await writer.drain()
+                    if backlog:
+                        # Keep delivering pictures while the source reports loss.
+                        # Waiting for local decoder silence would miss this case.
+                        await live.wait()
+                        await asyncio.sleep(.5)
+                        for seq, video_state in [(4413, "unavailable"), (4414, "live")]:
+                            data = dict(state="speaking", muted=False, seconds=2, video=video_state)
+                            event = {"seq": seq, "event": "voice.call", "data": data}
+                            writer.write(json.dumps(event).encode() + b"\n")
+                            await writer.drain()
+                            if video_state == "unavailable":
+                                await cleared.wait()
                 if method == "settings.get":
                     ready.set()
         except (ConnectionError, BrokenPipeError):
@@ -97,8 +111,13 @@ async def exercise(directory, enabled, approval=False, held=False):
                 print("f2", file=keys_out)
                 method, params = await asyncio.wait_for(pressed.get(), 2)
                 assert method == "voice.call_start" and params.get("video") is (True if enabled else None)
+                prefix = b""
                 if enabled:
                     await asyncio.wait_for(live.wait(), 4)
+                    if backlog:
+                        prefix = await asyncio.wait_for(app.stderr.readuntil(b"stats: video cleared\n"), 2)
+                        cleared.set()
+                        print("Source loss cleared queued pictures before input stopped")
                     await asyncio.sleep(4.5)
                 await asyncio.sleep(.6)
                 for key, expected in [("f1", "voice.call_mute"), ("b", "voice.barge_in"), ("f2", "voice.call_end")]:
@@ -111,7 +130,7 @@ async def exercise(directory, enabled, approval=False, held=False):
                     print(f"video {enabled} {key} to IPC {(time.monotonic() - started)*1000:.1f} ms")
                 print("quit", file=keys_out)
                 assert await asyncio.wait_for(app.wait(), 1) == 0
-                stats = (await app.stderr.read()).decode()
+                stats = (prefix + await app.stderr.read()).decode()
                 if enabled:
                     copies = re.search(r"stats: video copies ([0-9]+) uploads ([0-9]+)", stats)
                     if approval:

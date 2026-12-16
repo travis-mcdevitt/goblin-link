@@ -47,7 +47,9 @@ The two-second deadline starts at the last complete video unit. Both the
 daemon and viewer expire video after 1.75 s, leaving 250 ms for the audio
 tick, relay, UI polling and presentation. The viewer watches input and
 decoded output separately. A buffered picture cannot extend an input gap,
-and fresh input cannot mask a stalled decoder. The simulator checks the
+and fresh input cannot mask a stalled decoder. If the daemon reports loss
+first, the UI hides queued pictures until the daemon reports live video
+again. The simulator checks the
 daemon state and the first SDL presentation without the old texture against
 the original two-second limit. A completed SDL call does not measure when
 pixels become visible on a physical panel.

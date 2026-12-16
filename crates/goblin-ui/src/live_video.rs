@@ -2,6 +2,7 @@
 mod annex;
 mod decoder;
 use decoder::{Decoder, Stream};
+use goblin_ipc::types::VideoState;
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -10,7 +11,7 @@ use tokio::{
     time::{sleep, sleep_until, timeout, Instant},
 };
 
-const GAP: Duration = goblin_ipc::types::VideoState::STALE_AFTER;
+const GAP: Duration = VideoState::STALE_AFTER;
 const MAX_UNIT: usize = 256 * 1024;
 
 /// Only complete, dimension-checked 4:2:0 pictures leave the worker.
@@ -59,6 +60,7 @@ pub(crate) struct Receiver {
     _stop: oneshot::Sender<()>,
     view: watch::Receiver<View>,
     shown: View,
+    source_lost: bool,
 }
 impl Receiver {
     pub fn start(socket: PathBuf) -> Option<Self> {
@@ -85,6 +87,7 @@ impl Receiver {
             _stop: stop,
             view,
             shown: View::Starting,
+            source_lost: false,
         })
     }
     pub fn changed(&mut self) -> bool {
@@ -95,12 +98,21 @@ impl Receiver {
         self.shown = view.clone();
         true
     }
+    // A picture buffered in the relay may arrive after the daemon has
+    // already noticed the gap. Only a new Live report lifts that veto.
+    pub fn observe(&mut self, state: Option<VideoState>) {
+        match state {
+            Some(VideoState::Unavailable) => self.source_lost = true,
+            Some(VideoState::Live) => self.source_lost = false,
+            _ => {}
+        }
+    }
     pub fn unavailable(&self) -> bool {
-        matches!(self.shown, View::Unavailable)
+        self.source_lost || matches!(self.shown, View::Unavailable)
     }
     pub fn frame(&self) -> Option<Arc<Frame>> {
         match &self.shown {
-            View::Live(f) => Some(f.clone()),
+            View::Live(f) if !self.source_lost => Some(f.clone()),
             _ => None,
         }
     }

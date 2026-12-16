@@ -9,6 +9,38 @@ mod pattern;
 use pattern::{generate, FFMPEG};
 
 #[test]
+fn buffered_pictures_cannot_override_source_loss() {
+    let (tx, view) = watch::channel(View::Starting);
+    let mut receiver = Receiver {
+        _stop: oneshot::channel().0,
+        view,
+        shown: View::Starting,
+        source_lost: false,
+    };
+    let picture = || {
+        View::Live(Arc::new(Frame {
+            w: 2,
+            h: 2,
+            yuv: vec![0; 6],
+        }))
+    };
+    tx.send_replace(picture());
+    assert!(receiver.changed() && receiver.frame().is_some());
+    receiver.observe(Some(VideoState::Unavailable));
+    assert!(receiver.unavailable() && receiver.frame().is_none());
+    tx.send_replace(picture());
+    assert!(receiver.changed());
+    receiver.observe(None);
+    assert!(receiver.frame().is_none());
+    receiver.observe(Some(VideoState::Live));
+    assert!(receiver.frame().is_some());
+    tx.send_replace(View::Unavailable);
+    assert!(receiver.changed());
+    receiver.observe(Some(VideoState::Live));
+    assert!(receiver.frame().is_none());
+}
+
+#[test]
 fn annex_bounds() {
     let info = inspect(PROBE).unwrap();
     assert!(info.idr);
