@@ -367,7 +367,7 @@ async fn pump(
         if media.send(&samples, valid).await.is_none() {
             return "Media disconnected".into();
         }
-        let stale = last_picture.elapsed() >= Duration::from_secs(2);
+        let stale = last_picture.elapsed() >= VideoState::STALE_AFTER;
         if (relay.needs_key() || media.needs_keyframe() || stale)
             && media.request_keyframe().await.is_none()
         {
@@ -375,7 +375,7 @@ async fn pump(
         }
         let video = if !stale && relay.live() {
             VideoState::Live
-        } else if start.elapsed() < Duration::from_secs(2) {
+        } else if start.elapsed() < VideoState::STALE_AFTER {
             VideoState::Starting
         } else {
             VideoState::Unavailable

@@ -43,6 +43,15 @@ progressive Baseline 4:2:0, at most 768 pixels along either coded edge and
 393,216 coded pixels. Resizing needs a fresh IDR. A gap restores the avatar
 and requests a keyframe. A stuck or failed decoder gets one restart.
 
+The two-second deadline starts at the last complete video unit. Both the
+daemon and viewer expire video after 1.75 s, leaving 250 ms for the audio
+tick, relay, UI polling and presentation. The viewer watches input and
+decoded output separately. A buffered picture cannot extend an input gap,
+and fresh input cannot mask a stalled decoder. The simulator checks the
+daemon state and the first SDL presentation without the old texture against
+the original two-second limit. A completed SDL call does not measure when
+pixels become visible on a physical panel.
+
 ## Reproduce without a device
 
 Use the repository CI toolchain and CMake. The media crate declares Rust
@@ -132,3 +141,35 @@ paced minute produced all 1,500 frames. FFmpeg used 23.2 CPU seconds
 and reported 15,000 KiB peak RSS. The output went to a byte counter.
 This measured only decoding. The handheld still needs a full display,
 audio, sustained thermal and power check before enabling the feature.
+
+## Proposed Brick check, pending separate approval
+
+Keep the production feature off. The Office fixture is container-only.
+Before a hardware session, review a separate foreground adapter using the
+same synthetic peer, generated microphone samples, isolated IPC and real
+low-volume playback. Require a free display, a private executable RAM
+directory, usable thermal and frequency counters, and a way to return to
+the previous foreground. Do not run the installer, boot hook or normal
+launcher. They can write to persistent storage. Use no pairing, account,
+network, camera or microphone. Leave the mixer and CPU governor unchanged.
+
+1. Verify the approved binaries and fixture by checksum. Give the adapter
+   a 0700 scratch directory and the UI a private socket and input FIFO.
+   Start with video off. Record 60 s idle and 60 s audio-only.
+2. Enable video only in the fixture and run 448 × 768 at 25 fps and about
+   1 Mbit/s for ten minutes. Sample aggregate CPU, RSS, thermal zones,
+   clock rate, cooling state and available power counters every ten seconds.
+   Require at least 20 fresh pictures presented per second in steady
+   five-second windows, zero playback underruns, at most 10 ms extra p99
+   audio tick error, total CPU at most 60% and no throttling. Verify visible
+   motion separately from SDL upload counts. End the run on a thermal
+   warning, throttling, unsafe sound or unresponsive controls.
+3. In a short follow-up, mute and unmute with F1. Withhold only pictures for
+   five seconds. Verify visible avatar fallback within two seconds, continuous
+   audio and recovery at the next IDR. Check B to microphone reopening under
+   100 ms and F2 to media stop under one second. Use a hard session deadline
+   and record only aggregate measurements.
+4. On every exit hang up, quit and reap only the adapter's children. Verify
+   the private sockets and playback handles closed. Remove only the verified
+   scratch directory, restore the foreground and confirm sound and controls.
+   Missing measurements leave that hardware gate open.

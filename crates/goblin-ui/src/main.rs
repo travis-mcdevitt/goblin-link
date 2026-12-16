@@ -542,6 +542,8 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                 u2 = Instant::now();
             }
             #[cfg(feature = "live-video")]
+            let had_picture = video_texture.is_some();
+            #[cfg(feature = "live-video")]
             if let Some(picture) = app.video_frame() {
                 match show_picture(
                     &mut sdl_canvas,
@@ -562,6 +564,10 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                 video_texture = None;
             }
             sdl_canvas.present();
+            #[cfg(feature = "live-video")]
+            if stats_on && had_picture && video_texture.is_none() {
+                eprintln!("stats: video cleared");
+            }
             // Textures not placed for a while go first when there are too many.
             if sprite_bytes > SPRITE_BUDGET_BYTES || sprites.len() > SPRITE_BUDGET_COUNT {
                 let mut by_age: Vec<(u64, u64)> =

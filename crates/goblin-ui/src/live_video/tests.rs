@@ -114,6 +114,33 @@ async fn blocked_child_is_stopped_and_cancellation_does_not_wait() {
 }
 
 #[tokio::test]
+async fn late_picture_does_not_extend_the_two_second_input_gap() {
+    // A buffered picture can surface well after the last complete input.
+    let (_dir, decoder) = fixture(
+        "sleep 0.35\nprintf 'YUV4MPEG2 W448 H768 C420\\nFRAME\\n'\nhead -c 516096 /dev/zero\nexec sleep 10",
+    );
+    let (mut sender, view, worker) = start(decoder).await;
+    let sent = Instant::now();
+    send(&mut sender, PROBE).await;
+    // A partial length must neither restart the timer nor block the fallback.
+    sender.write_u8(0).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(1), sender.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        b'L'
+    );
+    assert!(matches!(*view.borrow(), View::Live(_)));
+    let key = tokio::time::timeout_at(sent + Duration::from_secs(2), sender.read_u8()).await;
+    assert_eq!(key.expect("missed avatar deadline").unwrap(), b'K');
+    assert!(matches!(*view.borrow(), View::Unavailable));
+    assert!(sent.elapsed() <= Duration::from_secs(2));
+    drop(sender);
+    assert!(worker.await.unwrap().is_err());
+}
+
+#[tokio::test]
 #[ignore = "requires the synthetic simulator FFmpeg"]
 async fn real_decode_gap_and_resize() {
     let decoder = Decoder::check(Path::new(FFMPEG)).await.unwrap();
@@ -130,9 +157,11 @@ async fn real_decode_gap_and_resize() {
         assert!(inspect(&generate(bad, "1").await[0]).is_none());
     }
     let (mut sender, mut view, worker) = start(decoder).await;
-    for _ in 0..5 {
+    for _ in 0..4 {
         send(&mut sender, PROBE).await;
     }
+    let last_sent = Instant::now();
+    send(&mut sender, PROBE).await;
     assert_eq!(timeout(GAP, sender.read_u8()).await.unwrap().unwrap(), b'L');
     let View::Live(frame) = view.borrow().clone() else {
         panic!("no frame")
@@ -140,7 +169,7 @@ async fn real_decode_gap_and_resize() {
     assert_eq!(frame.size(), (448, 768));
     assert!(frame.rgb()[0] > 245);
     assert_eq!(
-        timeout(GAP + Duration::from_millis(250), sender.read_u8())
+        tokio::time::timeout_at(last_sent + Duration::from_secs(2), sender.read_u8())
             .await
             .unwrap()
             .unwrap(),

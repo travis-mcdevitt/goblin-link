@@ -7,7 +7,12 @@ use goblin_ipc::{
     Method,
 };
 use std::{io::Write, path::Path, process::Stdio, sync::Arc};
-use tokio::{process::Command, sync::Notify, time::sleep};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::Notify,
+    time::sleep,
+};
 
 struct Fixture {
     examples: Value,
@@ -15,7 +20,7 @@ struct Fixture {
     ready: Notify,
     start: Notify,
     commands: mpsc::Sender<CallCmd>,
-    states: Mutex<Vec<VideoState>>,
+    states: Mutex<Vec<(VideoState, Instant)>>,
 }
 
 impl Handler for Fixture {
@@ -56,8 +61,8 @@ impl Handler for Fixture {
 impl CallObserver for Fixture {
     fn video(&self, state: VideoState) {
         let mut states = self.states.lock().unwrap();
-        if states.last() != Some(&state) {
-            states.push(state);
+        if states.last().map(|s| s.0) != Some(state) {
+            states.push((state, Instant::now()));
         }
     }
     fn phase(&self, phase: Phase, muted: bool, seconds: f64) {
@@ -72,7 +77,7 @@ impl CallObserver for Fixture {
                 muted,
                 seconds,
                 reason: None,
-                video: self.states.lock().unwrap().last().copied(),
+                video: self.states.lock().unwrap().last().map(|s| s.0),
             }))
             .unwrap();
     }
@@ -145,6 +150,22 @@ async fn exercise() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    // Observe the first completed SDL presentation without the texture.
+    // Timestamp the notification as it arrives, not when the call exits.
+    let stderr = app.stderr.take().unwrap();
+    let stats = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut cleared = None;
+        let mut log = String::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line == "stats: video cleared" {
+                cleared.get_or_insert_with(Instant::now);
+            }
+            log.push_str(&line);
+            log.push('\n');
+        }
+        (cleared, log)
+    });
     tokio::select! {
         _ = fixture.ready.notified() => {}
         result = app.wait() => panic!("UI exited during startup: {result:?}"),
@@ -188,15 +209,16 @@ async fn exercise() {
         },
     );
     let controls = drive_controls(&mut input, &sink, &frames, inbound, outgoing);
-    let (reason, end) = tokio::join!(session, controls);
+    let (reason, (end, last_sent)) = tokio::join!(session, controls);
     assert_eq!(reason.as_deref(), Some("local_end"));
     println!("F2 to media stop: {:?}", end.elapsed());
     assert!(end.elapsed() < Duration::from_secs(1));
     assert!(!video.exists());
     assert_eq!(*signal.calls.lock().unwrap(), [ENDPOINT, JOIN, END]);
     use VideoState::*;
+    let states = fixture.states.lock().unwrap().clone();
     assert_eq!(
-        *fixture.states.lock().unwrap(),
+        states.iter().map(|s| s.0).collect::<Vec<_>>(),
         [Starting, Live, Unavailable, Live]
     );
     writeln!(input, "quit").unwrap();
@@ -206,7 +228,19 @@ async fn exercise() {
         .unwrap();
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
-    let log = String::from_utf8_lossy(&output.stderr);
+    let (cleared, log) = stats.await.unwrap();
+    let daemon = states[2].1.checked_duration_since(last_sent).unwrap();
+    let display = cleared
+        .expect("no video fallback")
+        .checked_duration_since(last_sent)
+        .unwrap();
+    println!("Last video input to daemon fallback {daemon:?}, SDL clear {display:?}");
+    for elapsed in [daemon, display] {
+        assert!(
+            elapsed <= Duration::from_secs(2),
+            "late fallback: {elapsed:?}"
+        );
+    }
     assert!(output.status.success(), "{log}");
     let uploads: Vec<_> = log
         .lines()
@@ -241,8 +275,9 @@ async fn drive_controls(
     frames: &[Vec<u8>],
     inbound: mpsc::Sender<Event>,
     mut outgoing: mpsc::Receiver<bool>,
-) -> Instant {
+) -> (Instant, Instant) {
     let mut last = Instant::now();
+    let mut last_sent = None;
     let mut playing = Vec::new();
     let mut gap = Vec::new();
     let mut tick = 0;
@@ -261,6 +296,9 @@ async fn drive_controls(
         }
         // The same 20 ms clock drives the audio and 25 fps peer fixture.
         if tick & 1 == 0 && !(500..750).contains(&tick) {
+            if tick < 500 {
+                last_sent = Some(Instant::now());
+            }
             let i = (tick / 2) % frames.len();
             inbound
                 .send(Event::Video(muse_rtc::video::Unit {
@@ -307,7 +345,7 @@ async fn drive_controls(
                 // Keep both ends of the peer alive until the UI's hang-up
                 // reaches the pump. Dropping inbound would simulate link loss.
                 while outgoing.recv().await.is_some() {}
-                return end;
+                return (end, last_sent.unwrap());
             }
             _ => {}
         }

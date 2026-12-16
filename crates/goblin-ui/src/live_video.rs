@@ -10,7 +10,7 @@ use tokio::{
     time::{sleep, sleep_until, timeout, Instant},
 };
 
-const GAP: Duration = Duration::from_secs(2);
+const GAP: Duration = goblin_ipc::types::VideoState::STALE_AFTER;
 const MAX_UNIT: usize = 256 * 1024;
 
 /// Only complete, dimension-checked 4:2:0 pictures leave the worker.
@@ -144,7 +144,7 @@ async fn display(
     feedback.write_u8(b'R').await?;
     let mut stream: Option<Stream> = None;
     let mut failures = 0;
-    let mut deadline = Instant::now() + GAP;
+    let mut decoder_deadline = Instant::now() + GAP;
     let mut last_input = Instant::now();
     let mut live = false;
     loop {
@@ -152,6 +152,13 @@ async fn display(
         let unit = read_unit(&mut input);
         tokio::pin!(unit);
         loop {
+            // Buffered output must not keep an old picture on screen after
+            // input stops. New input must not keep a stalled decoder alive.
+            let deadline = if stream.is_some() {
+                decoder_deadline.min(last_input + GAP)
+            } else {
+                decoder_deadline
+            };
             let mut fault = false;
             let mut consumed = false;
             tokio::select! {
@@ -168,13 +175,13 @@ async fn display(
                         if stream.is_none() && info.idr {
                             if let Some(size)=info.size {
                                 stream=decoder.start(size);
-                                deadline=Instant::now()+GAP;
+                                decoder_deadline=Instant::now()+GAP;
                                 fault=stream.is_none();
                             }
                         }
                         if let Some(s)=stream.as_mut(){
                             last_input=Instant::now();
-                            if matches!(timeout(deadline.saturating_duration_since(last_input),s.feed(&data)).await,Ok(Ok(()))){break}
+                            if matches!(tokio::time::timeout_at(decoder_deadline,s.feed(&data)).await,Ok(Ok(()))){break}
                             fault=true;
                         }else if !changed && !fault && !info.idr {break}
                     }
@@ -186,7 +193,7 @@ async fn display(
                     picture
                 }=>{
                     if let Some(picture)=picture{
-                        deadline=Instant::now()+GAP;
+                        decoder_deadline=Instant::now()+GAP;
                         tx.send_replace(View::Live(picture));
                         if !live {feedback.write_u8(b'L').await?; live=true;}
                         continue;
@@ -208,7 +215,7 @@ async fn display(
                     return Ok(());
                 }
             }
-            deadline = Instant::now() + GAP;
+            decoder_deadline = Instant::now() + GAP;
             feedback.write_u8(b'K').await?;
             if consumed {
                 break;

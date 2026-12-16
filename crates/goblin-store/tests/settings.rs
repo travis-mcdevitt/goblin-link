@@ -300,9 +300,12 @@ fn live_video_is_explicit_and_per_profile() {
     let mut a = open("a");
     assert_eq!(a.get(None).unwrap()["voice.live_video"], false);
     assert!(a.set(&map(json!({"voice.live_video":"yes"}))).is_err());
+    a.set(&map(json!({"hermes.pinned":["usage"]}))).unwrap();
     a.set(&map(json!({"voice.live_video":true}))).unwrap();
     assert_eq!(open("a").get(None).unwrap()["voice.live_video"], true);
     assert_eq!(open("b").get(None).unwrap()["voice.live_video"], false);
     a.set(&map(json!({"voice.live_video":false}))).unwrap();
-    assert_eq!(open("a").get(None).unwrap()["voice.live_video"], false);
+    let saved = open("a").get(None).unwrap();
+    assert_eq!(saved["voice.live_video"], false);
+    assert_eq!(saved["hermes.pinned"], json!(["usage"]));
 }

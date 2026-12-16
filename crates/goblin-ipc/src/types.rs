@@ -1312,6 +1312,12 @@ pub enum VideoState {
     Unavailable,
 }
 
+impl VideoState {
+    /// Leave 250 ms of the two-second fallback budget for the audio tick,
+    /// relay, UI polling and presentation on a busy handheld.
+    pub const STALE_AFTER: std::time::Duration = std::time::Duration::from_millis(1750);
+}
+
 /// Payload of `voice.call`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceCallEvent {
