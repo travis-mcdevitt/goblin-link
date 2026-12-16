@@ -8,6 +8,19 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 mod pattern;
 use pattern::{generate, FFMPEG};
 
+impl Frame {
+    pub(crate) fn synthetic_picture() -> Arc<Self> {
+        let mut picture = Frame {
+            w: 2,
+            h: 2,
+            yuv: vec![140, 140, 140, 140, 96, 164],
+            matte: None,
+        };
+        picture.matte = matte::Matte::default().update(&picture);
+        Arc::new(picture)
+    }
+}
+
 #[test]
 fn buffered_pictures_cannot_override_source_loss() {
     let (tx, view) = watch::channel(View::Starting);
@@ -17,14 +30,7 @@ fn buffered_pictures_cannot_override_source_loss() {
         shown: View::Starting,
         source_lost: false,
     };
-    let picture = || {
-        View::Live(Arc::new(Frame {
-            w: 2,
-            h: 2,
-            yuv: vec![0; 6],
-            matte: None,
-        }))
-    };
+    let picture = || View::Live(Frame::synthetic_picture());
     tx.send_replace(picture());
     assert!(receiver.changed() && receiver.frame().is_some());
     receiver.observe(Some(VideoState::Unavailable));

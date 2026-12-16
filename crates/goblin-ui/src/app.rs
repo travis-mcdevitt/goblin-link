@@ -4796,7 +4796,22 @@ mod note_input_tests {
         fn take_self_sent_result(&mut self) -> Option<crate::data::NoteEnd> {
             self.ends.borrow_mut().pop()
         }
+        #[cfg(feature = "live-video")]
+        fn call_start(&mut self) -> Result<(), String> {
+            self.mock.call_start()
+        }
+        #[cfg(feature = "live-video")]
+        fn call(&self) -> Option<crate::data::CallView> {
+            self.mock.call()
+        }
+        #[cfg(feature = "live-video")]
+        fn video_frame(&self) -> Option<std::sync::Arc<crate::live_video::Frame>> {
+            self.mock
+                .call()
+                .map(|_| crate::live_video::Frame::synthetic_picture())
+        }
         fn call_end(&mut self) {
+            self.mock.call_end();
             self.log.borrow_mut().push("call");
         }
         fn shutdown_daemon(&mut self) {
@@ -4841,6 +4856,32 @@ mod note_input_tests {
             ui,
         );
         app.render(canvas, ui, 1000);
+    }
+
+    #[test]
+    #[cfg(feature = "live-video")]
+    fn video_matte_only_clears_the_visible_picture_background() {
+        let (mut app, _, mut ui) = app();
+        let mut canvas = Canvas::new(1024, 768);
+        let page = app.theme.pal.page;
+        app.data.call_start().unwrap();
+        let rgb = app.video_frame().unwrap().rgb();
+        let matte = Color::rgb(rgb[0], rgb[1], rgb[2]);
+        assert_ne!(page, matte);
+        app.render(&mut canvas, &mut ui, 100);
+        assert_eq!(canvas.get(10, 384), matte);
+        assert_eq!(canvas.get(1014, 384), matte);
+        for (keyboard, expected) in [(false, matte), (true, page), (false, matte)] {
+            app.keyboard_open = keyboard;
+            ui.sprites.begin(true, app.sprite_salt());
+            app.render(&mut canvas, &mut ui, 200);
+            assert_eq!(ui.sprites.clear, Some(expected));
+            assert_eq!(app.theme.pal.page, page);
+        }
+        app.data.call_end();
+        ui.sprites.begin(true, app.sprite_salt());
+        app.render(&mut canvas, &mut ui, 300);
+        assert_eq!(ui.sprites.clear, Some(page));
     }
 
     #[test]
