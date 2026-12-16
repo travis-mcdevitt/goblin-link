@@ -38,8 +38,8 @@ const MAX_PER_PUMP: usize = 256;
 /// What an outstanding request was for.
 #[derive(Debug, Clone)]
 enum Pending {
-    /// A change to a setting, and what it was changed to.
-    SettingSaved(serde_json::Map<String, serde_json::Value>),
+    /// A change to a setting.
+    SettingSaved,
     /// A `builds.*` request: the answer is the list.
     Builds,
     /// A `requests.*` request: the answer is the list.
@@ -371,7 +371,7 @@ impl LiveProvider {
         if self.call.take().is_some() {
             self.call_end = Some("lost the Goblin Link service".into());
         }
-        let saving = |p: &Pending| matches!(p, Pending::SettingSaved(_));
+        let saving = |p: &Pending| matches!(p, Pending::SettingSaved);
         if self.pending.values().any(saving) {
             self.setting_error = Some(why.to_owned());
             self.restore_settings();
@@ -503,7 +503,7 @@ impl LiveProvider {
         };
         // Replies from the old profile must not repopulate a cleared screen.
         // A change that was refused is still said, and only taken back.
-        let refused = !r.ok && matches!(kind, Pending::SettingSaved(_));
+        let refused = !r.ok && matches!(kind, Pending::SettingSaved);
         if self.switching_profile
             && !refused
             && !matches!(
@@ -595,10 +595,10 @@ impl LiveProvider {
                     self.keep_settings(&s.values);
                 }
             }
-            Pending::SettingSaved(values) => {
-                if ok {
-                    self.settings_kept.extend(values);
-                } else {
+            Pending::SettingSaved => {
+                // One that was kept is told by `settings.changed`, in the order the daemon
+                // made them. Answers can come in another, so they say nothing of the value.
+                if !ok {
                     self.setting_error = Some(err_text);
                     self.restore_settings();
                 }
@@ -1279,8 +1279,10 @@ impl DataProvider for LiveProvider {
         values.insert(key.to_owned(), value);
         // Shown at once; the daemon's settings.changed event confirms it.
         self.apply_settings(&values);
-        let saving = Pending::SettingSaved(values.clone());
-        let sent = self.request(goblin_ipc::types::SettingsValues { values }, saving);
+        let sent = self.request(
+            goblin_ipc::types::SettingsValues { values },
+            Pending::SettingSaved,
+        );
         if sent.is_err() {
             self.restore_settings();
         }
@@ -2493,17 +2495,22 @@ mod tests {
         let ends: [&dyn Fn(&mut LiveProvider); 3] = [&refuse, &switching, &lose];
         for end in ends {
             let mut p = LiveProvider::new("/nonexistent");
-            p.on_event(Event::SettingsChanged(goblin_ipc::types::SettingsValues {
-                values: values(&["usage"]),
-            }));
-            // One change that was kept, then one that is not.
-            p.apply_settings(&values(&["usage", "pdf"]));
-            let kept = Pending::SettingSaved(values(&["usage", "pdf"]));
-            p.pending.insert(1, kept);
-            p.on_response(Response::success(1, serde_json::json!({})));
+            // Two changes that were kept, answered in the other order; then one that is not.
+            for (id, pins) in [(3, &["usage"][..]), (4, &["usage", "pdf"])] {
+                p.apply_settings(&values(pins));
+                p.pending.insert(id, Pending::SettingSaved);
+            }
+            for pins in [&["usage"][..], &["usage", "pdf"]] {
+                let values = values(pins);
+                let changed = goblin_ipc::types::SettingsValues { values };
+                p.on_event(Event::SettingsChanged(changed));
+            }
+            for id in [4, 3] {
+                p.on_response(Response::success(id, serde_json::json!({})));
+            }
             assert_eq!(p.take_setting_error(), None);
             p.apply_settings(&values(&["pdf"]));
-            p.pending.insert(2, Pending::SettingSaved(values(&["pdf"])));
+            p.pending.insert(2, Pending::SettingSaved);
             end(&mut p);
             let why = p.take_setting_error().expect("said");
             assert!(why.contains("switch in progress"), "{why}");
