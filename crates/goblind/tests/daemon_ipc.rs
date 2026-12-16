@@ -42,16 +42,26 @@ async fn start_with_platform(
     script: Script,
     platform: Option<Arc<goblin_platform::Platform>>,
 ) -> Harness {
-    let tmp = tempfile::tempdir().unwrap();
+    start_profile(tempfile::tempdir().unwrap(), script, platform).await
+}
+
+async fn start_profile(
+    tmp: tempfile::TempDir,
+    script: Script,
+    platform: Option<Arc<goblin_platform::Platform>>,
+) -> Harness {
     let data = tmp.path().join("data");
     let runtime = tmp.path().join("run");
     std::fs::create_dir_all(&data).unwrap();
 
     let layout = Layout::new(&data);
     let profiles = ProfileStore::open(layout.clone()).unwrap();
-    profiles.create("test").unwrap();
-    profiles.set_active("test").unwrap();
-    let profile = profiles.profile("test").unwrap();
+    let active = profiles.active().unwrap_or_else(|| {
+        profiles.create("test").unwrap();
+        profiles.set_active("test").unwrap();
+        "test".into()
+    });
+    let profile = profiles.profile(&active).unwrap();
 
     let settings = SettingsStore::open(&layout.settings_file())
         .and_then(|s| s.with_profile(&profile.settings_file()))
@@ -74,7 +84,7 @@ async fn start_with_platform(
     std::fs::create_dir_all(homes.join("test")).unwrap();
     std::fs::create_dir_all(homes.join("other")).unwrap();
     let rules = goblind::exec::scope::FileRules {
-        home: homes.join("test"),
+        home: homes.join(&active),
         homes,
         storage: Some(tmp.path().join("card")),
         denied: vec![data.clone()],
@@ -83,11 +93,10 @@ async fn start_with_platform(
     let identity = profile.identity().unwrap();
     let device = DeviceDescription {
         node_id: identity.node_id(),
-        display_name: "test".into(),
+        display_name: active.clone(),
         version: "0".into(),
         commands: executor.specs(),
     };
-    let device_for_cfg = device.clone();
 
     let bus = Arc::new(EventBus::new(random_uuid()));
     let state = build_state(
@@ -97,7 +106,7 @@ async fn start_with_platform(
         platform,
         settings,
         consent,
-        "test".into(),
+        active.clone(),
         stores,
         executor,
         device,
@@ -106,26 +115,13 @@ async fn start_with_platform(
     state.set_homes_dir(tmp.path().join("homes"));
     state.set_built_dir(tmp.path().join("built"));
 
-    let sim = SimVm::start(script).await;
-    let mut cfg = SessionConfig::new(sim.host(), "vm-1", "tok", device_for_cfg);
-    cfg.insecure_plaintext = true;
-
-    let session_state = state.clone();
-    tokio::spawn(async move {
-        service::run_one_session(&session_state, cfg).await;
-    });
-
-    let socket = paths::socket_path(&runtime, "test").unwrap();
+    let sim = connect_vm(&state, script).await;
+    let socket = paths::socket_path(&runtime, &active).unwrap();
     let handler = Arc::new(DaemonHandler::new(state.clone()));
     let server = Server::bind(&socket, handler, bus.clone(), ServerConfig::default()).unwrap();
     tokio::spawn(async move {
         let _ = server.run(pending::<()>()).await;
     });
-
-    // Wait for the device to register with the simulated VM.
-    tokio::time::timeout(Duration::from_secs(5), sim.wait_registered())
-        .await
-        .expect("device registers");
 
     Harness {
         state,
@@ -133,6 +129,18 @@ async fn start_with_platform(
         _tmp: tmp,
         _sim: sim,
     }
+}
+
+async fn connect_vm(state: &Arc<DaemonState>, script: Script) -> SimVm {
+    let sim = SimVm::start(script).await;
+    let mut cfg = SessionConfig::new(sim.host(), "vm-1", "tok", state.device());
+    cfg.insecure_plaintext = true;
+    let state = state.clone();
+    tokio::spawn(async move { service::run_one_session(&state, cfg).await });
+    tokio::time::timeout(Duration::from_secs(5), sim.wait_registered())
+        .await
+        .expect("device registers");
+    sim
 }
 
 fn script_with_reply() -> Script {
@@ -146,7 +154,7 @@ fn script_with_reply() -> Script {
             json!({"type":"event","event":"task.status",
                    "payload":{"session_id":"main","reply_to_message_id":"u1","status":"completed"}}),
         ],
-        subscribe_known: true,
+        ..Script::default()
     }
 }
 
@@ -173,9 +181,105 @@ async fn connect(socket: &std::path::Path) -> Client {
         .unwrap()
 }
 
+fn named(name: &str) -> Script {
+    Script {
+        gadget_me: Some((
+            200,
+            json!({"result":{"muse_name":name}})
+                .to_string()
+                .into_bytes(),
+        )),
+        ..Script::default()
+    }
+}
+
+async fn wait_status(client: &Client, link: LinkState, name: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = client.request(DaemonStatusParams {}).await.unwrap();
+            if status.link == link && status.agent.name == name {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected link and agent name")
+}
+
+async fn wait_lookup(sim: &SimVm) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sim
+            .requests()
+            .iter()
+            .any(|(_, path)| path == "/api/gadget/me")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Gadget name request");
+}
+
+#[tokio::test]
+async fn muse_name_is_read_again_on_reconnect_and_never_follows_a_profile_switch() {
+    let h = start(named("  Juniper  ")).await;
+    let client = connect(&h.socket).await;
+    wait_status(&client, LinkState::Online, "Juniper").await;
+    h._sim.disconnect().await;
+    wait_status(&client, LinkState::Offline, "Muse").await;
+
+    let second = connect_vm(&h.state, named("Birch")).await;
+    wait_status(&client, LinkState::Online, "Birch").await;
+    for sim in [&h._sim, &second] {
+        assert_eq!(
+            sim.requests()
+                .iter()
+                .filter(|(_, path)| path == "/api/gadget/me")
+                .count(),
+            1
+        );
+    }
+
+    h.state.profiles.create("other").unwrap();
+    client
+        .request(ProfileSwitchParams {
+            name: "other".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), h.state.wait_shutdown())
+        .await
+        .unwrap();
+    // Re-open the same stores, as the daemon does after a switch. Hold the new
+    // reply open so a cached name cannot be hidden by a fast successful lookup.
+    let other = start_profile(
+        h._tmp,
+        Script {
+            gadget_me: None,
+            ..Script::default()
+        },
+        None,
+    )
+    .await;
+    wait_lookup(&other._sim).await;
+    let client = connect(&other.socket).await;
+    let status = client.request(DaemonStatusParams {}).await.unwrap();
+    assert_eq!(status.profile, "other");
+    assert_eq!(status.agent.name, "Muse");
+    assert_eq!(status.link, LinkState::Online);
+    other._sim.disconnect().await;
+    wait_status(&client, LinkState::Offline, "Muse").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_send_streams_events_to_an_ipc_client() {
-    let h = start(script_with_reply()).await;
+async fn chat_send_streams_events_even_when_the_gadget_name_is_forbidden() {
+    let h = start(Script {
+        gadget_me: Some((403, br#"{"result":{"muse_name":"Denied"}}"#.to_vec())),
+        ..script_with_reply()
+    })
+    .await;
+    wait_lookup(&h._sim).await;
     let client = connect(&h.socket).await;
     client
         .subscribe(SubscribeParams {
@@ -215,6 +319,17 @@ async fn chat_send_streams_events_to_an_ipc_client() {
     }
     assert!(saw_user, "the user message was echoed");
     assert_eq!(assistant_text, "Hello there");
+    let status = client.request(DaemonStatusParams {}).await.unwrap();
+    assert_eq!(status.link, LinkState::Online);
+    assert_eq!(status.agent.name, "Muse");
+    let requests = h._sim.requests();
+    for path in ["/api/gadget/me", "/identity"] {
+        assert_eq!(
+            requests.iter().filter(|(_, p)| p == path).count(),
+            1,
+            "{requests:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -224,6 +339,7 @@ async fn a_message_that_creates_its_chat_is_sent_first_and_reported_honestly() {
         chat_ack: json!({"message_id": "u1", "session_id": "c-new"}),
         subscribe_events: Vec::new(),
         subscribe_known: false,
+        ..Script::default()
     })
     .await;
     let client = connect(&h.socket).await;

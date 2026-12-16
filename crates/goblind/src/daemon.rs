@@ -65,7 +65,7 @@ pub struct LinkStatus {
     pub last_error: Option<String>,
     /// The agent's latest activity.
     pub activity: Option<Activity>,
-    /// The agent's display name from `/identity`, once read.
+    /// The agent's display name, once read.
     pub agent_name: Option<String>,
     /// Directory holding the agent's avatar files, once prepared (see `avatar.rs`).
     pub avatar_dir: Option<String>,
@@ -341,8 +341,27 @@ impl DaemonState {
         link.token_age_s = token_age_s;
     }
 
-    /// Reads `/identity` and records the agent's display name for `daemon.status`.
-    /// Best effort: the name stays "Muse" when the route is unavailable.
+    /// A Muse name belongs to one registered connection, never to the next pairing.
+    pub(crate) fn set_muse_name(&self, name: Option<String>) {
+        let known = name.is_some();
+        if known && self.switch_pending() {
+            return;
+        }
+        let mut link = self.link.write().unwrap();
+        link.agent_name = name;
+        if known {
+            // Clients re-read daemon.status on link events. The connection hasn't changed.
+            let event = LinkStateEvent {
+                state: link.state,
+                since: link.since,
+                error: None,
+            };
+            drop(link);
+            let _ = self.bus.publish(&Event::LinkState(event));
+        }
+    }
+
+    /// Refresh the avatar and, for Hermes, the name it reports with it.
     pub async fn refresh_identity(self: &Arc<Self>) {
         let Some(link) = self.link() else {
             return;
@@ -5393,7 +5412,7 @@ mod voice_tests {
         let data = tmp.path().join("data");
         assert_eq!(
             read(data.join("profiles/test/settings.json")),
-            json!({"hermes.show_steps": false})
+            json!({"hermes.show_steps": false, "hermes.pinned": null})
         );
         rename_profile(&state, "test", "den", false).unwrap();
         let error = dispatch(state.clone(), set("hermes.show_steps", true))
@@ -5406,7 +5425,7 @@ mod voice_tests {
         );
         assert_eq!(
             read(data.join("profiles/den/settings.json")),
-            json!({"hermes.show_steps": false}),
+            json!({"hermes.show_steps": false, "hermes.pinned": null}),
             "the renamed profile keeps it"
         );
         dispatch(state.clone(), set("haptics.enabled", false))

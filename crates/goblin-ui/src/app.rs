@@ -942,6 +942,16 @@ impl App {
             }
             changed = true;
         }
+        // The sheet was opened before what this profile pinned was known (or the profile
+        // changed under it): now it is, and the sheet starts again from that.
+        if matches!(self.overlay, Overlay::Commands) || self.controls_over_commands {
+            let early = self.data.setting(crate::data::PINNED).is_none();
+            if self.sheet.early && !early {
+                self.show_commands(self.sheet.tab);
+                changed = true;
+            }
+            self.sheet.early = early;
+        }
         // A call runs inside the chat: the avatar grows while it lasts and follows its state.
         // An ending is quiet unless something went wrong.
         if let Some(reason) = self.data.take_call_end() {
@@ -1001,6 +1011,10 @@ impl App {
         if self.data.take_reply_stopped() {
             ui.mascot.set_state(goblin_ui_kit::MascotState::Idle);
             self.show_toast(ToastKind::Info, "Stopped", "");
+            changed = true;
+        }
+        if let Some(why) = self.data.take_setting_error() {
+            self.show_toast(ToastKind::Error, "Not saved", &why);
             changed = true;
         }
         if let Some(why) = self.data.take_reply_failed() {
@@ -1953,15 +1967,51 @@ impl App {
     /// Opens the command sheet. While a reply is under way, stopping it is what is most
     /// likely wanted: first.
     fn open_commands(&mut self) {
-        self.sheet = commands::Sheet::open(self.data.can_stop_reply(), self.data.hermes_commands());
+        self.sheet = commands::Sheet::open(
+            self.data.can_stop_reply(),
+            self.data.hermes_commands(),
+            &self.pins(),
+        );
+        self.sheet.early = self.data.setting(crate::data::PINNED).is_none();
         self.overlay = Overlay::Commands;
         self.mark_dirty();
     }
 
-    /// The command sheet: Up and Down move, L2 and R2 a page, L1 and R1 change group, X
-    /// finds, A sends what is chosen and Start adds words to it first. B clears what was
-    /// found, then closes, as Y does. Our own few (Hermes has not said what it offers) take
-    /// only A, B, Y and moving.
+    /// The commands and skills pinned in this profile, in order: our own few until the owner
+    /// changes what is pinned.
+    fn pins(&self) -> Vec<String> {
+        self.data
+            .setting(crate::data::PINNED)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_else(|| {
+                let few = commands::COMMON.iter();
+                few.map(|(_, name)| (*name).to_owned()).collect()
+            })
+    }
+
+    /// The command sheet's rows, and whether they are Hermes's.
+    fn command_rows(&self) -> (Vec<commands::Row>, bool) {
+        self.sheet.rows(self.data.hermes_commands(), &self.pins())
+    }
+
+    /// Pins the command, or unpins it.
+    fn toggle_pin(&mut self, command: &commands::Command) {
+        // Not known yet (a profile was just switched to): a change would be made to our own
+        // few and lose what this profile had.
+        if self.data.setting(crate::data::PINNED).is_none() {
+            return;
+        }
+        let name = command.text.trim_start_matches('/');
+        let pins = self.sheet.toggled(&self.pins(), name);
+        if let Err(e) = self.data.set_setting(crate::data::PINNED, pins.into()) {
+            self.show_toast(ToastKind::Error, "Not saved", &e);
+        }
+    }
+
+    /// The command sheet: Up and Down move, L2 and R2 a page, L1 and R1 change tab, X finds,
+    /// Y pins and unpins, A sends what is chosen and Start adds words to it first. B clears
+    /// what was found, then closes. Our own few (Hermes has not said what it offers) take
+    /// only A, B, Y (which closes) and moving.
     fn handle_commands(&mut self, ev: InputEvent, ui: &mut Ui) {
         self.mark_dirty();
         if self.sheet.typing {
@@ -1976,39 +2026,51 @@ impl App {
             }
             return;
         }
-        let (rows, native) = self.sheet.rows(self.data.hermes_commands());
+        let (rows, native) = self.command_rows();
         self.sheet.settle(&rows);
         let page = self.sheet.page.max(1) as isize;
-        let moves = [
-            (Button::Up, -1),
-            (Button::Down, 1),
-            (Button::L2, -page),
-            (Button::R2, page),
-        ];
-        if let Some((_, by)) = moves.into_iter().find(|(b, _)| ev.pressed(*b)) {
+        if ev.pressed(Button::Up) || ev.pressed(Button::Down) {
+            self.sheet.next(&rows, ev.button == Button::Up);
+        } else if ev.pressed(Button::L2) || ev.pressed(Button::R2) {
+            let by = if ev.button == Button::L2 { -page } else { page };
             self.sheet.step(&rows, by);
         } else if ev.just_pressed(Button::B) && native && !self.sheet.filter.is_empty() {
             self.sheet.filter.clear();
             self.restart_commands();
-        } else if ev.just_pressed(Button::B) || ev.just_pressed(Button::Y) {
+        } else if ev.just_pressed(Button::B) || (!native && ev.just_pressed(Button::Y)) {
             self.overlay = Overlay::None;
+        } else if ev.just_pressed(Button::Y) {
+            if let Some(commands::Row::Command(c)) = rows.get(self.sheet.focus) {
+                self.toggle_pin(c);
+            }
         } else if ev.just_pressed(Button::Select) {
             self.open_controls();
         } else if ev.just_pressed(Button::A) || (native && ev.just_pressed(Button::Start)) {
             let add_text = ev.button == Button::Start;
             self.run_command(rows.get(self.sheet.focus), add_text, ui);
         } else if native && (ev.just_pressed(Button::L1) || ev.just_pressed(Button::R1)) {
-            self.sheet.skills = ev.button == Button::R1;
-            self.restart_commands();
+            if let Some(tab) = self.sheet.beside(ev.button == Button::L1) {
+                self.show_commands(tab);
+            }
         } else if native && ev.just_pressed(Button::X) {
+            // Finding is for what is not pinned: it looks through every command.
+            if self.sheet.tab == commands::Tab::Pinned {
+                self.show_commands(commands::Tab::Commands);
+            }
             self.sheet.typing = true;
             self.kb = KeyboardState::default();
         }
     }
 
+    /// The command sheet on another of its tabs.
+    fn show_commands(&mut self, tab: commands::Tab) {
+        let pins = self.pins();
+        self.sheet.show(tab, self.data.hermes_commands(), &pins);
+    }
+
     /// The command sheet back on its first row: what it lists has changed.
     fn restart_commands(&mut self) {
-        let (rows, _) = self.sheet.rows(self.data.hermes_commands());
+        let (rows, _) = self.command_rows();
         self.sheet.restart(&rows);
     }
 
@@ -2533,15 +2595,18 @@ impl App {
                     self.overlay = Overlay::Provider { focus: 1 };
                 }
             }
-            // The command sheet: Hermes's, being searched, or our own few as an older
-            // plugin leaves it.
-            "commands" | "commands-find" | "commands-older" => {
+            // The command sheet: what is pinned, every command, being searched, or our own
+            // few as an older plugin leaves it.
+            "commands" | "commands-all" | "commands-find" | "commands-older" => {
                 self.data.set_demo_scenario("hermes");
                 if name != "commands-older" {
                     self.data.set_demo_scenario("hermes-commands");
                 }
                 self.autoscroll_bottom(Screen::Chat.key());
                 self.open_commands();
+                if matches!(name, "commands-all" | "commands-find") {
+                    self.show_commands(commands::Tab::Commands);
+                }
                 if name == "commands-find" {
                     self.sheet.filter = "se".into();
                     self.sheet.typing = true;
@@ -3481,7 +3546,7 @@ impl App {
 
     /// The command sheet: Hermes's, or our own few as they always were.
     fn render_commands(&mut self, p: &mut Painter, bounds: Rect) {
-        let (rows, native) = self.sheet.rows(self.data.hermes_commands());
+        let (rows, native) = self.command_rows();
         self.sheet.settle(&rows);
         if !native {
             let labels: Vec<&str> = rows
@@ -3505,7 +3570,7 @@ impl App {
 
     /// The buttons of the command sheet (see [`App::handle_commands`]).
     fn command_hints(&self) -> Hints {
-        let (rows, native) = self.sheet.rows(self.data.hermes_commands());
+        let (rows, native) = self.command_rows();
         if !native {
             return Hints::new()
                 .add(Button::A, "Choose")
@@ -3534,14 +3599,20 @@ impl App {
         };
         // The hint strip keeps what fits, in this order: B before the rest.
         let h = Hints::new().add(Button::A, a).add(Button::B, b);
-        let h = if matches!(focused, Some(commands::Row::Command(c)) if !c.needs_text) {
-            h.add(Button::Start, "Add text")
-        } else {
-            h
+        let h = match focused {
+            Some(commands::Row::Command(c)) => {
+                let h = h.add(Button::Y, if c.pinned { "Unpin" } else { "Pin" });
+                if c.needs_text {
+                    h
+                } else {
+                    h.add(Button::Start, "Add text")
+                }
+            }
+            _ => h,
         };
         h.add(Button::X, "Find")
             .add(Button::L1, "")
-            .add(Button::R1, "Commands, skills")
+            .add(Button::R1, "Tabs")
             .add(Button::L2, "")
             .add(Button::R2, "Page")
     }
@@ -4839,9 +4910,8 @@ mod note_input_tests {
         assert_eq!(*sent.borrow(), vec!["/status".to_owned()]);
         // The last row is the last command.
         press(&mut app, Button::Y);
-        for _ in 0..commands::COMMON.len() + 3 {
-            press(&mut app, Button::Down);
-        }
+        press(&mut app, Button::R2);
+        press(&mut app, Button::R2);
         press(&mut app, Button::A);
         assert_eq!(sent.borrow().last().map(String::as_str), Some("/new"));
     }
@@ -5083,7 +5153,7 @@ mod profile_overlay_tests {
 
     /// The sheet's rows as shown: a heading after `#`.
     fn shown(app: &App) -> Vec<String> {
-        let (rows, _) = app.sheet.rows(app.data.hermes_commands());
+        let (rows, _) = app.command_rows();
         rows.iter()
             .map(|row| match row {
                 commands::Row::Stop => "Stop".to_owned(),
@@ -5113,16 +5183,13 @@ mod profile_overlay_tests {
             .collect()
     }
 
-    /// Hermes's commands come in two groups along the top, L1 and R1 between them: the
-    /// common few first, then Hermes's own headings in its order; the skills by themselves.
+    /// The sheet opens on what is pinned, our few until that is changed. L1 and R1 step to
+    /// Hermes's commands, under its own headings in its order, and to the skills.
     #[test]
-    fn the_commands_come_in_two_groups_under_hermess_headings() {
+    fn the_sheet_is_what_is_pinned_then_the_commands_and_the_skills() {
         let (mut app, mut ui) = command_sheet(&["hermes-commands"]);
-        let rows = shown(&app);
-        let common: Vec<&str> = rows[1..8].iter().map(String::as_str).collect();
-        assert_eq!(rows[0], "# Common");
         assert_eq!(
-            common,
+            shown(&app),
             [
                 "/status",
                 "/model",
@@ -5133,38 +5200,128 @@ mod profile_overlay_tests {
                 "/new"
             ]
         );
-        let headings: Vec<&str> = rows[8..]
-            .iter()
-            .filter_map(|r| r.strip_prefix("# "))
-            .collect();
+        assert_eq!(app.sheet.focus, 0);
+        hit(&mut app, &mut ui, Button::L1);
+        assert_eq!(app.sheet.tab, commands::Tab::Pinned, "nothing before it");
+        hit(&mut app, &mut ui, Button::R1);
+        let rows = shown(&app);
+        let headings: Vec<&str> = rows.iter().filter_map(|r| r.strip_prefix("# ")).collect();
         assert_eq!(
             headings,
             ["Session", "Configuration", "Tools & Skills", "Info"]
         );
-        assert_eq!(
-            rows[9], "/title",
-            "Hermes's order, without the common few again"
-        );
+        assert_eq!(rows[1..3], ["/new", "/retry"], "Hermes's order");
         assert_eq!(rows.iter().filter(|r| *r == "/status").count(), 1);
         assert_eq!(app.sheet.focus, 1, "the first command, not its heading");
         hit(&mut app, &mut ui, Button::R1);
         assert_eq!(shown(&app), ["/pdf", "/weather"]);
         hit(&mut app, &mut ui, Button::Down);
+        hit(&mut app, &mut ui, Button::R1);
+        assert_eq!(app.sheet.tab, commands::Tab::Skills, "nothing after it");
         hit(&mut app, &mut ui, Button::L1);
-        assert_eq!(shown(&app)[0], "# Common");
+        assert_eq!(shown(&app)[0], "# Session");
         hit(&mut app, &mut ui, Button::R1);
         hit(&mut app, &mut ui, Button::A);
         assert_eq!(commands_sent(&app), ["/pdf"]);
         assert!(matches!(app.overlay, Overlay::None));
     }
 
-    /// X finds a command by part of its name or a word of what it does, in either group;
-    /// B clears what was found, and then closes.
+    /// What Y does in the sheet, as its hints say it.
+    fn y_does(app: &App) -> Option<&'static str> {
+        let hints = app.command_hints();
+        let y = hints.items().iter().find(|h| h.button == Button::Y);
+        y.map(|h| h.label)
+    }
+
+    /// Y pins the command or skill chosen, last, and unpins one that is: there in place, so
+    /// that Y again takes it back. It never closes the sheet. With nothing pinned our few do
+    /// not come back, and Y then A sends nothing.
+    #[test]
+    fn y_pins_and_unpins() {
+        let (mut app, mut ui) = command_sheet(&["hermes-commands"]);
+        let first = shown(&app);
+        assert_eq!(y_does(&app), Some("Unpin"));
+        hit(&mut app, &mut ui, Button::Y);
+        assert!(matches!(app.overlay, Overlay::Commands));
+        assert_eq!(app.pins()[0], "model");
+        assert_eq!((shown(&app), app.sheet.focus), (first, 0));
+        assert_eq!(y_does(&app), Some("Pin"));
+        hit(&mut app, &mut ui, Button::Y);
+        assert_eq!(app.pins()[0], "status", "back in its place");
+        hit(&mut app, &mut ui, Button::Y);
+
+        hit(&mut app, &mut ui, Button::R1);
+        choose(&mut app, &mut ui, "/bg");
+        assert_eq!(y_does(&app), Some("Pin"));
+        hit(&mut app, &mut ui, Button::Y);
+        hit(&mut app, &mut ui, Button::R1);
+        hit(&mut app, &mut ui, Button::Y);
+        hit(&mut app, &mut ui, Button::B);
+        assert!(matches!(app.overlay, Overlay::None));
+        hit(&mut app, &mut ui, Button::Y);
+        let pinned = [
+            "/model",
+            "/help",
+            "/retry",
+            "/undo",
+            "/compress",
+            "/new",
+            "/bg",
+            "/pdf",
+        ];
+        assert_eq!(shown(&app), pinned);
+
+        for _ in pinned {
+            assert_eq!(y_does(&app), Some("Unpin"));
+            hit(&mut app, &mut ui, Button::Y);
+            hit(&mut app, &mut ui, Button::Down);
+        }
+        assert!(app.pins().is_empty());
+        hit(&mut app, &mut ui, Button::B);
+        hit(&mut app, &mut ui, Button::Y);
+        assert!(shown(&app).is_empty());
+        assert_eq!(y_does(&app), None);
+        hit(&mut app, &mut ui, Button::A);
+        assert!(commands_sent(&app).is_empty());
+    }
+
+    /// Before the profile's settings are read, Y changes nothing: it would be our few that
+    /// were changed, and what the profile had pinned lost.
+    #[test]
+    fn nothing_is_pinned_before_the_settings_are_known() {
+        let (mut app, mut ui) = command_sheet(&["hermes-commands"]);
+        app.data.set_demo_scenario("pins-unknown");
+        hit(&mut app, &mut ui, Button::Y);
+        assert_eq!(app.data.setting(crate::data::PINNED), None);
+
+        // Known while the sheet is open: it shows them and no others, in their order, and a
+        // change starts from them.
+        app.tick(&mut ui, 1000);
+        let set = |app: &mut App, pins: serde_json::Value| {
+            app.data.set_setting(crate::data::PINNED, pins).unwrap();
+        };
+        set(&mut app, serde_json::json!(["new", "status"]));
+        app.tick(&mut ui, 1016);
+        assert_eq!(shown(&app), ["/new", "/status"]);
+        hit(&mut app, &mut ui, Button::Y);
+        hit(&mut app, &mut ui, Button::Y);
+        assert_eq!(app.pins(), ["new", "status"]);
+
+        let (mut app, mut ui) = command_sheet(&["hermes-commands", "pins-unknown"]);
+        set(&mut app, serde_json::json!([]));
+        app.tick(&mut ui, 1000);
+        assert!(shown(&app).is_empty());
+    }
+
+    /// X finds a command by part of its name or a word of what it does, in the commands or
+    /// the skills: from the pinned ones, in the commands. B clears what was found, and then
+    /// closes.
     #[test]
     fn x_finds_commands_by_name_and_description_and_b_clears() {
         let (mut app, mut ui) = command_sheet(&["hermes-commands"]);
         hit(&mut app, &mut ui, Button::X);
         assert!(app.sheet.typing);
+        assert_eq!(app.sheet.tab, commands::Tab::Commands);
         // A types the key under the focus, X takes it back, as in the composer.
         hit(&mut app, &mut ui, Button::A);
         assert_eq!(app.sheet.filter.chars().count(), 1);
@@ -5192,6 +5349,7 @@ mod profile_overlay_tests {
     #[test]
     fn a_command_that_needs_words_never_goes_out_bare() {
         let (mut app, mut ui) = command_sheet(&["hermes-commands"]);
+        hit(&mut app, &mut ui, Button::R1);
         choose(&mut app, &mut ui, "/bg");
         hit(&mut app, &mut ui, Button::A);
         assert!(commands_sent(&app).is_empty());
@@ -5210,7 +5368,11 @@ mod profile_overlay_tests {
     #[test]
     fn while_hermes_replies_every_command_is_sent() {
         let (mut app, mut ui) = command_sheet(&["hermes-commands", "replying"]);
-        assert_eq!(shown(&app)[..3], ["Stop", "# Common", "/status"]);
+        assert_eq!(shown(&app)[..2], ["Stop", "/status"]);
+        // There is nothing to pin in Stop, and Y leaves the sheet open.
+        assert_eq!(y_does(&app), None);
+        hit(&mut app, &mut ui, Button::Y);
+        assert!(matches!(app.overlay, Overlay::Commands));
         // On Stop: no words to add, and B is there whatever else fits.
         let hints: Vec<(Button, &str)> = app
             .command_hints()
@@ -5238,7 +5400,7 @@ mod profile_overlay_tests {
             assert!(matches!(app.overlay, Overlay::Commands), "{button:?}");
             let sheet = &app.sheet;
             assert!(
-                !sheet.skills && !sheet.typing && !app.keyboard_open,
+                sheet.tab == commands::Tab::Pinned && !sheet.typing && !app.keyboard_open,
                 "{button:?}"
             );
         }
@@ -5256,7 +5418,14 @@ mod profile_overlay_tests {
         hit(&mut app, &mut ui, Button::Select);
         assert!(matches!(app.overlay, Overlay::Controls));
         let listed: Vec<Button> = app.controls.iter().map(|(b, _)| *b).collect();
-        for button in [Button::A, Button::X, Button::Start, Button::R1, Button::B] {
+        for button in [
+            Button::A,
+            Button::X,
+            Button::Y,
+            Button::Start,
+            Button::R1,
+            Button::B,
+        ] {
             assert!(listed.contains(&button), "{button:?} in {listed:?}");
         }
         hit(&mut app, &mut ui, Button::Down);

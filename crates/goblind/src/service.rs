@@ -146,14 +146,27 @@ pub async fn run_one_session(state: &Arc<DaemonState>, mut config: SessionConfig
         }
     }
 
-    let outcome = tokio::select! {
-        o = session.wait_closed() => o,
-        () = state.wait_shutdown() => {
-            session.request_stop();
-            session.wait_closed().await;
-            Outcome::Stopped
+    // Keep the lookup inside this session. Closing it cancels a slow read
+    // before a reconnect or a different profile can take its place.
+    let serve = async {
+        tokio::select! {
+            o = session.wait_closed() => o,
+            () = state.wait_shutdown() => {
+                session.request_stop();
+                session.wait_closed().await;
+                Outcome::Stopped
+            }
         }
     };
+    tokio::pin!(serve);
+    let outcome = tokio::select! {
+        o = &mut serve => o,
+        Some(name) = session.read_muse_name() => {
+            state.set_muse_name(Some(name));
+            serve.await
+        }
+    };
+    state.set_muse_name(None);
     state.set_link(None);
     if outcome != Outcome::Stopped {
         state.set_link_state(LinkState::Offline, None);

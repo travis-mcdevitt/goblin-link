@@ -39,8 +39,8 @@ use crate::error::{LinkError, LinkResult};
 
 const NOISE_PATH: &str = "/v1/noise";
 const CONTROL_PATH: &str = "/api/gadget/control";
-/// The control stream, and every message on it, goes to the VM's Gadget API; every other
-/// request goes to its daemon.
+const GADGET_ME_PATH: &str = "/api/gadget/me";
+/// The control stream and every message on it go to the VM's Gadget API.
 const CONTROL_SERVICE: ServiceType = ServiceType::Gadget;
 /// What the device is, as the SDK's `protocols/DEVICE.md` has a gadget say it: the family
 /// every device built from the SDK registers, and a model id and name of this project's own.
@@ -589,7 +589,7 @@ impl LinkSession {
         let bytes = serde_json::to_vec(&body).map_err(|_| LinkError::Invalid("bad body".into()))?;
         let headers = http_headers(&[Header::new("Content-Type", "application/json")]);
         let (status, resp) = self
-            .request_raw("POST", CHAT_PATH, &bytes, headers, REQUEST_TIMEOUT)
+            .request_raw("POST", CHAT_PATH, &bytes, headers, ServiceType::Daemon)
             .await?;
         if !(200..300).contains(&status) {
             return Err(LinkError::HttpStatus {
@@ -612,7 +612,7 @@ impl LinkSession {
         headers: &[Header],
     ) -> LinkResult<(u16, Value)> {
         let (status, resp) = self
-            .request_raw(method, path, body, headers.to_vec(), REQUEST_TIMEOUT)
+            .request_raw(method, path, body, headers.to_vec(), ServiceType::Daemon)
             .await?;
         let value = if resp.is_empty() {
             Value::Null
@@ -624,13 +624,41 @@ impl LinkSession {
         Ok((status, value))
     }
 
+    /// The paired Linux Gadget API supplies only the name here. Never try the
+    /// daemon service on refusal, or use any asset references in this response.
+    pub async fn read_muse_name(&self) -> Option<String> {
+        if *self.shared.registered.borrow() != RegState::Ok {
+            return None;
+        }
+        let (status, body) = self
+            .request_raw(
+                "GET",
+                GADGET_ME_PATH,
+                &[],
+                http_headers(&[]),
+                ServiceType::Gadget,
+            )
+            .await
+            .ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        let reply: Value = serde_json::from_slice(&body).ok()?;
+        let raw = reply.get("result")?.get("muse_name")?.as_str()?;
+        let name = raw.trim();
+        if name.is_empty() || name.chars().count() > 64 || raw.chars().any(char::is_control) {
+            return None;
+        }
+        Some(name.to_owned())
+    }
+
     async fn request_raw(
         &self,
         method: &str,
         path: &str,
         body: &[u8],
         headers: Vec<Header>,
-        timeout: Duration,
+        service: ServiceType,
     ) -> LinkResult<(u16, Vec<u8>)> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(LinkError::NotConnected);
@@ -646,7 +674,7 @@ impl LinkSession {
                 io.transport.start_stream_request(
                     method,
                     path,
-                    ServiceType::Daemon,
+                    service,
                     &headers,
                     random_chunk_id(&mut OsRng),
                 )?
@@ -655,7 +683,7 @@ impl LinkSession {
                     method,
                     path,
                     body,
-                    ServiceType::Daemon,
+                    service,
                     &headers,
                     random_chunk_id(&mut OsRng),
                 )?
@@ -684,7 +712,7 @@ impl LinkSession {
                     let frames = io.transport.encrypt_body_chunk(
                         stream_id,
                         &body[offset..end],
-                        ServiceType::Daemon,
+                        service,
                         last,
                         random_chunk_id(&mut OsRng),
                     )?;
@@ -700,7 +728,7 @@ impl LinkSession {
             stream_id
         };
 
-        let result = tokio::time::timeout(timeout, rx).await;
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, rx).await;
         self.shared
             .pending
             .lock()
@@ -712,7 +740,7 @@ impl LinkSession {
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(LinkError::SessionEnded),
             Err(_) => {
-                self.reset_stream(stream_id).await;
+                self.reset_stream(stream_id, service).await;
                 Err(LinkError::Timeout)
             }
         }
@@ -935,7 +963,7 @@ impl LinkSession {
                 Err(LinkError::SessionEnded)
             }
             Err(_) => {
-                self.reset_stream(stream_id).await;
+                self.reset_stream(stream_id, ServiceType::Daemon).await;
                 Err(LinkError::Timeout)
             }
         }
@@ -1018,7 +1046,7 @@ impl LinkSession {
         Ok(())
     }
 
-    async fn reset_stream(&self, stream_id: i64) {
+    async fn reset_stream(&self, stream_id: i64, service: ServiceType) {
         self.shared
             .pending
             .lock()
@@ -1034,7 +1062,7 @@ impl LinkSession {
         }
         if let Ok(frames) = io.transport.encrypt_reset(
             stream_id,
-            ServiceType::Daemon,
+            service,
             "request ended",
             ResetCode::Cancelled,
             random_chunk_id(&mut OsRng),
@@ -1680,7 +1708,9 @@ impl HttpStream {
             let session = LinkSession {
                 shared: self.shared.clone(),
             };
-            session.reset_stream(self.stream_id).await;
+            session
+                .reset_stream(self.stream_id, ServiceType::Daemon)
+                .await;
         } else {
             self.shared
                 .pending
@@ -1807,7 +1837,9 @@ impl DuplexStream {
                 .entries
                 .remove(&self.stream_id);
         } else {
-            self.session.reset_stream(self.stream_id).await;
+            self.session
+                .reset_stream(self.stream_id, ServiceType::Daemon)
+                .await;
         }
     }
 }
