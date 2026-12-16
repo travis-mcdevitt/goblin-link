@@ -31,6 +31,13 @@ impl Drop for Stream {
     fn drop(&mut self) {
         self.output.abort();
         let _ = self.child.start_kill();
+        // The per-call runtime can disappear immediately after this drop.
+        // Reap here on the dedicated decoder thread, without depending on
+        // a later call to collect this child. Bound the wait on a stuck OS.
+        let deadline = std::time::Instant::now() + Duration::from_millis(50);
+        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 impl Stream {
