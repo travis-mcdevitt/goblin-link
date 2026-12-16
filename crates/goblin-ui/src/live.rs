@@ -38,6 +38,8 @@ const MAX_PER_PUMP: usize = 256;
 /// What an outstanding request was for.
 #[derive(Debug, Clone)]
 enum Pending {
+    /// A change to a setting.
+    SettingSaved,
     /// A `builds.*` request: the answer is the list.
     Builds,
     /// A `requests.*` request: the answer is the list.
@@ -197,6 +199,8 @@ pub struct LiveProvider {
     /// Every setting as the daemon reports it, and a counter that moves when any changes.
     settings: serde_json::Map<String, serde_json::Value>,
     settings_rev: u64,
+    /// Why the last change to a setting was not kept, until the app has said so.
+    setting_error: Option<String>,
     /// Where the agent's avatar files are (`daemon.status` agent.avatar_path).
     avatar_dir: Option<String>,
     /// What Muse says it is doing (`agent.activity`), while a turn is open.
@@ -274,6 +278,7 @@ impl LiveProvider {
             caption_seq: 0,
             settings: serde_json::Map::new(),
             settings_rev: 0,
+            setting_error: None,
             avatar_dir: None,
             activity: String::new(),
             steps: crate::data::Steps::default(),
@@ -566,6 +571,16 @@ impl LiveProvider {
                     self.apply_settings(&s.values);
                 }
             }
+            Pending::SettingSaved => {
+                if !ok {
+                    // It was shown as changed: what the daemon has kept replaces it.
+                    self.setting_error = Some(err_text);
+                    self.send(
+                        goblin_ipc::types::SettingsGetParams { keys: None },
+                        Pending::Settings,
+                    );
+                }
+            }
             Pending::Profiles => {
                 if let Ok(list) =
                     serde_json::from_value::<goblin_ipc::types::ProfileListResult>(value)
@@ -783,6 +798,8 @@ impl LiveProvider {
         self.builds.clear();
         self.requests.clear();
         self.hermes_commands.clear();
+        // Until the next profile's are read, none can be changed (see `App::toggle_pin`).
+        self.settings.remove(crate::data::PINNED);
         self.turns.clear();
         self.sides.clear();
         self.unseen_notices = false;
@@ -1239,7 +1256,14 @@ impl DataProvider for LiveProvider {
         values.insert(key.to_owned(), value);
         // Shown at once; the daemon's settings.changed event confirms it.
         self.apply_settings(&values);
-        self.request(goblin_ipc::types::SettingsValues { values }, Pending::Ack)
+        self.request(
+            goblin_ipc::types::SettingsValues { values },
+            Pending::SettingSaved,
+        )
+    }
+
+    fn take_setting_error(&mut self) -> Option<String> {
+        self.setting_error.take()
     }
 
     fn settings_rev(&self) -> u64 {
@@ -2421,6 +2445,27 @@ mod tests {
         refuse(&mut p);
         assert!(p.take_note_end(), "let go before the answer");
         assert!(p.ptt_release.is_none());
+    }
+
+    /// A change to a setting is shown at once. One the daemon refuses is said once, and what
+    /// the daemon has kept is asked for, to take its place.
+    #[test]
+    fn a_setting_that_is_not_kept_is_said() {
+        let mut p = LiveProvider::new("/nonexistent");
+        p.pending.insert(1, Pending::SettingSaved);
+        p.on_response(Response::failure(
+            1,
+            goblin_ipc::IpcError::new(goblin_ipc::ErrorCode::Busy, "profile switch in progress"),
+        ));
+        let why = p.take_setting_error().expect("said");
+        assert!(why.contains("profile switch in progress"), "{why}");
+        assert_eq!(p.take_setting_error(), None, "once");
+
+        // Another profile's pins are not taken for this one's.
+        let pins = serde_json::json!(["usage"]);
+        p.settings.insert(crate::data::PINNED.into(), pins);
+        p.forget_profile();
+        assert_eq!(p.setting(crate::data::PINNED), None);
     }
 
     /// A message on its way out when the daemon goes is not left looking sent-in-progress:

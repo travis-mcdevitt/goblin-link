@@ -1,14 +1,16 @@
-//! The command sheet of a chat with a Hermes (Y): the commands Hermes said it offers, in two
-//! groups, each with Hermes's own description. Before it has said, and with an older plugin
-//! that never does, the sheet is a few commands of our own.
+//! The command sheet of a chat with a Hermes (Y): what the owner pinned, then the commands
+//! and the skills Hermes said it offers, each with Hermes's own description. Before it has
+//! said, and with an older plugin that never does, the sheet is a few commands of our own.
 
 use goblin_ipc::types::{HermesCommand, HermesCommandGroup};
+use goblin_ui_kit::icons::Icon;
 use goblin_ui_kit::widgets::{Painter, TextRole};
 use goblin_ui_kit::Rect;
 
 /// What the sheet offers before Hermes has said what it has, under our own labels: the ones
 /// that only show something first, so that Y pressed and then A by mistake changes nothing;
-/// the one that starts over last. With Hermes's list, these head it as "Common".
+/// the one that starts over last. With Hermes's list, these are what is pinned until the
+/// owner changes it.
 pub(super) const COMMON: &[(&str, &str)] = &[
     ("Status", "status"),
     ("Choose a model", "model"),
@@ -22,13 +24,36 @@ pub(super) const COMMON: &[(&str, &str)] = &[
 /// The most rows the sheet shows at once.
 const MOST_ROWS: usize = 10;
 
+/// The sheet's tabs, in order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Tab {
+    #[default]
+    Pinned,
+    Commands,
+    Skills,
+}
+
+impl Tab {
+    const ALL: [Tab; 3] = [Tab::Pinned, Tab::Commands, Tab::Skills];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Pinned => "Pinned",
+            Tab::Commands => "Commands",
+            Tab::Skills => "Skills",
+        }
+    }
+}
+
 /// The sheet as the owner has left it, while it is open.
 #[derive(Default)]
 pub(super) struct Sheet {
     /// A reply was under way when the sheet opened: "Stop" is its first row.
     pub stop: bool,
-    /// The skills are shown, not the commands.
-    pub skills: bool,
+    pub tab: Tab,
+    /// What was pinned when the Pinned tab was shown. It lists these until it is left, so
+    /// that what is unpinned there keeps its place and can be pinned again.
+    held: Vec<String>,
     /// What the list is narrowed to, as typed.
     pub filter: String,
     /// The keyboard is up, typing the filter.
@@ -55,34 +80,72 @@ pub(super) struct Command {
     pub text: String,
     pub description: String,
     pub needs_text: bool,
+    pub pinned: bool,
 }
 
-impl From<&HermesCommand> for Command {
-    fn from(c: &HermesCommand) -> Self {
+impl Command {
+    fn new(c: &HermesCommand, pins: &[String]) -> Self {
         Command {
             label: format!("/{}", c.name),
             text: format!("/{}", c.name),
             description: c.description.clone(),
             needs_text: c.needs_text,
+            pinned: pins.contains(&c.name),
         }
     }
 }
 
 impl Sheet {
-    /// The sheet as Y opens it, on its first row.
-    pub fn open(stop: bool, list: &[HermesCommand]) -> Self {
+    /// The sheet as Y opens it, on the first of what is pinned. That holds with nothing
+    /// pinned: the first of Hermes's commands may start over, and Y then A by mistake must
+    /// not.
+    pub fn open(stop: bool, list: &[HermesCommand], pins: &[String]) -> Self {
         let mut sheet = Sheet {
             stop,
             page: 6,
             ..Sheet::default()
         };
-        sheet.restart(&sheet.rows(list).0);
+        sheet.show(Tab::Pinned, list, pins);
         sheet
     }
 
+    /// Shows `tab`, on its first row.
+    pub fn show(&mut self, tab: Tab, list: &[HermesCommand], pins: &[String]) {
+        self.tab = tab;
+        self.held = pins.to_vec();
+        self.restart(&self.rows(list, pins).0);
+    }
+
+    /// The tab after this one (before it, for `back`), if there is one.
+    pub fn beside(&self, back: bool) -> Option<Tab> {
+        let at = self.tab as usize;
+        let to = if back { at.checked_sub(1)? } else { at + 1 };
+        Tab::ALL.get(to).copied()
+    }
+
+    /// `pins` with `name` pinned, or not pinned if it was: last, or where it was if it was
+    /// unpinned on this showing of the Pinned tab.
+    pub fn toggled(&self, pins: &[String], name: &str) -> Vec<String> {
+        if pins.iter().any(|p| p == name) {
+            return pins.iter().filter(|p| *p != name).cloned().collect();
+        }
+        if self.tab != Tab::Pinned {
+            return pins.iter().cloned().chain([name.to_owned()]).collect();
+        }
+        let mut all = self.listed(pins);
+        all.retain(|p| *p == name || pins.iter().any(|q| q == p));
+        all.into_iter().map(str::to_owned).collect()
+    }
+
+    /// What the Pinned tab lists: what was pinned as it was shown, then what has been since.
+    fn listed<'a>(&'a self, pins: &'a [String]) -> Vec<&'a str> {
+        let since = pins.iter().filter(|p| !self.held.contains(p));
+        self.held.iter().chain(since).map(String::as_str).collect()
+    }
+
     /// The rows for `list`, the commands Hermes offers, and whether they are Hermes's: with
-    /// none, they are our own few.
-    pub fn rows(&self, list: &[HermesCommand]) -> (Vec<Row>, bool) {
+    /// none, they are our own few. `pins` is what is pinned now.
+    pub fn rows(&self, list: &[HermesCommand], pins: &[String]) -> (Vec<Row>, bool) {
         let mut rows = Vec::new();
         if self.stop {
             rows.push(Row::Stop);
@@ -100,37 +163,33 @@ impl Sheet {
                     text: format!("/{name}"),
                     description: String::new(),
                     needs_text: false,
+                    pinned: false,
                 })
             }));
             return (rows, false);
         }
-        let group = if self.skills {
-            HermesCommandGroup::Skills
-        } else {
-            HermesCommandGroup::Commands
-        };
         let needle = self.filter.trim().trim_start_matches('/').to_lowercase();
+        let found = |c: &&HermesCommand| {
+            c.name.contains(&needle) || c.description.to_lowercase().contains(&needle)
+        };
+        let group = match self.tab {
+            // In the owner's order, without headings. What Hermes does not offer (any more)
+            // stays pinned and is not shown.
+            Tab::Pinned => {
+                let names = self.listed(pins).into_iter();
+                let offered = names.filter_map(|n| list.iter().copied().find(|c| c.name == n));
+                let found = offered.filter(found);
+                rows.extend(found.map(|c| Row::Command(Command::new(c, pins))));
+                return (rows, true);
+            }
+            Tab::Commands => HermesCommandGroup::Commands,
+            Tab::Skills => HermesCommandGroup::Skills,
+        };
         let shown: Vec<&HermesCommand> = list
             .into_iter()
-            .filter(|c| {
-                c.group == group
-                    && (c.name.contains(&needle) || c.description.to_lowercase().contains(&needle))
-            })
+            .filter(|c| c.group == group)
+            .filter(found)
             .collect();
-        // Our few first, under "Common", and then not again under Hermes's headings. While
-        // finding, under Hermes's headings alone.
-        let mut shown = shown;
-        if group == HermesCommandGroup::Commands && needle.is_empty() {
-            let common: Vec<&HermesCommand> = COMMON
-                .iter()
-                .filter_map(|(_, name)| shown.iter().copied().find(|c| c.name == *name))
-                .collect();
-            if !common.is_empty() {
-                rows.push(Row::Heading("Common".into()));
-                rows.extend(common.iter().map(|c| Row::Command(Command::from(*c))));
-                shown.retain(|c| !common.iter().any(|k| k.name == c.name));
-            }
-        }
         // Hermes's headings, in the order it gave its commands.
         let mut headings: Vec<&str> = Vec::new();
         for c in &shown {
@@ -143,7 +202,7 @@ impl Sheet {
                 rows.push(Row::Heading(heading.to_owned()));
             }
             let under = shown.iter().filter(|c| c.category == heading);
-            rows.extend(under.map(|c| Row::Command(Command::from(*c))));
+            rows.extend(under.map(|c| Row::Command(Command::new(c, pins))));
         }
         (rows, true)
     }
@@ -158,6 +217,16 @@ impl Sheet {
     pub fn settle(&mut self, rows: &[Row]) {
         if !matches!(rows.get(self.focus), Some(Row::Stop | Row::Command(_))) {
             self.restart(rows);
+        }
+    }
+
+    /// Moves the choice to the next row (the one before, for `up`), past headings. The ends
+    /// wrap, as in the chats list, so the far end is one press away.
+    pub fn next(&mut self, rows: &[Row], up: bool) {
+        let before = self.focus;
+        self.step(rows, if up { -1 } else { 1 });
+        if self.focus == before {
+            self.step(rows, if up { isize::MAX } else { -isize::MAX });
         }
     }
 
@@ -185,7 +254,7 @@ fn first(rows: &[Row]) -> usize {
         .unwrap_or(0)
 }
 
-/// Draws the sheet: the two groups along the top, the rows, and the chosen command's
+/// Draws the sheet: the tabs along the top, the rows, and the chosen command's
 /// description under them. While the filter is typed the keyboard takes the bottom, and the
 /// sheet keeps to what is left without the description.
 pub(super) fn draw(p: &mut Painter, bounds: Rect, sheet: &mut Sheet, rows: &[Row]) {
@@ -227,9 +296,10 @@ pub(super) fn draw(p: &mut Painter, bounds: Rect, sheet: &mut Sheet, rows: &[Row
     );
     p.canvas.fill_rrect(card, m.radius_card, pal.surface);
 
-    // The groups, and what they are narrowed to.
+    // The tabs, and what they are narrowed to.
     let mut x = card.x + pad;
-    for (label, on) in [("Commands", !sheet.skills), ("Skills", sheet.skills)] {
+    for tab in Tab::ALL {
+        let (label, on) = (tab.label(), tab == sheet.tab);
         let cw = p.measure(label, TextRole::Body) + m.pad * 2.0;
         p.chip(Rect::new(x, card.y + pad, cw, tabh), label, on, false);
         x += cw + m.pad * 0.5;
@@ -287,8 +357,14 @@ pub(super) fn draw(p: &mut Painter, bounds: Rect, sheet: &mut Sheet, rows: &[Row
                 continue;
             }
             Row::Stop => ("Stop", pal.text),
+            // Unpinned just now: it goes when the tab is left.
+            Row::Command(c) if sheet.tab == Tab::Pinned && !c.pinned => {
+                (c.label.as_str(), pal.text_muted)
+            }
             Row::Command(c) => (c.label.as_str(), pal.text),
         };
+        // On the Pinned tab what is pinned needs no mark.
+        let marked = sheet.tab != Tab::Pinned && matches!(row, Row::Command(c) if c.pinned);
         if i == sheet.focus {
             p.canvas
                 .fill_rrect(r, m.radius_card * 0.6, pal.subtle_strong);
@@ -298,9 +374,19 @@ pub(super) fn draw(p: &mut Painter, bounds: Rect, sheet: &mut Sheet, rows: &[Row
             TextRole::Body,
             r.x + pad * 0.5,
             text_y(r),
-            r.w - pad,
+            r.w - pad - if marked { m.body * 1.5 } else { 0.0 },
             color,
         );
+        if marked {
+            let x = r.right() - pad * 0.5 - m.body;
+            p.icon(
+                Icon::Check,
+                m.body,
+                x,
+                r.cy() - m.body * 0.5,
+                pal.text_muted,
+            );
+        }
     }
     if !rows.iter().any(|r| matches!(r, Row::Command(_))) {
         let at = usize::from(sheet.stop) as f32;
@@ -388,8 +474,8 @@ mod tests {
         }
     }
 
-    fn labels(sheet: &Sheet, list: &[HermesCommand]) -> Vec<String> {
-        let (rows, _) = sheet.rows(list);
+    fn labels(sheet: &Sheet, list: &[HermesCommand], pins: &[String]) -> Vec<String> {
+        let (rows, _) = sheet.rows(list, pins);
         rows.iter()
             .filter_map(|r| match r {
                 Row::Command(c) => Some(c.label.clone()),
@@ -398,8 +484,12 @@ mod tests {
             .collect()
     }
 
+    fn names(of: &[&str]) -> Vec<String> {
+        of.iter().map(|n| (*n).to_owned()).collect()
+    }
+
     /// Approvals are answered on their cards only: a list that offers them anyway, in
-    /// either group, shows neither, and one with nothing else is our own few.
+    /// either group, shows neither, pinned or not, and one with nothing else is our own few.
     #[test]
     fn approve_and_deny_are_never_offered() {
         use HermesCommandGroup::{Commands, Skills};
@@ -408,15 +498,21 @@ mod tests {
             command("status", Commands),
             command("deny", Skills),
         ];
-        let mut sheet = Sheet::open(false, &list);
-        assert_eq!(labels(&sheet, &list), ["/status"]);
-        sheet.skills = true;
-        assert!(labels(&sheet, &list).is_empty());
+        let pins = names(&["approve", "status", "deny"]);
+        let mut sheet = Sheet::open(false, &list, &pins);
+        assert_eq!(sheet.tab, Tab::Pinned);
+        assert_eq!(labels(&sheet, &list, &pins), ["/status"]);
+        sheet.tab = Tab::Commands;
+        assert_eq!(labels(&sheet, &list, &pins), ["/status"]);
+        sheet.tab = Tab::Skills;
+        assert!(labels(&sheet, &list, &pins).is_empty());
         sheet.filter = "approve".into();
-        sheet.skills = false;
-        assert!(labels(&sheet, &list).is_empty());
+        for tab in Tab::ALL {
+            sheet.tab = tab;
+            assert!(labels(&sheet, &list, &pins).is_empty(), "{tab:?}");
+        }
         let only = [command("approve", Commands), command("deny", Commands)];
-        let (rows, native) = Sheet::open(false, &only).rows(&only);
+        let (rows, native) = Sheet::open(false, &only, &pins).rows(&only, &pins);
         assert!(!native);
         assert_eq!(rows.len(), COMMON.len());
     }
@@ -426,22 +522,28 @@ mod tests {
     #[test]
     fn moving_in_an_empty_list_does_nothing() {
         let list = [command("status", HermesCommandGroup::Commands)];
-        let mut sheet = Sheet::open(false, &list);
-        sheet.skills = true;
-        for skills in [true, false] {
-            sheet.skills = skills;
-            sheet.filter = if skills { "" } else { "nothing like it" }.into();
-            let (rows, native) = sheet.rows(&list);
+        let mut sheet = Sheet::open(false, &list, &[]);
+        for (tab, filter) in [
+            (Tab::Pinned, ""),
+            (Tab::Skills, ""),
+            (Tab::Commands, "nothing like it"),
+        ] {
+            sheet.tab = tab;
+            sheet.filter = filter.into();
+            let (rows, native) = sheet.rows(&list, &[]);
             assert!(native && rows.is_empty());
             sheet.restart(&rows);
             for by in [1, -1, 6, -6] {
                 sheet.step(&rows, by);
                 assert_eq!(sheet.focus, 0);
+                sheet.next(&rows, by < 0);
+                assert_eq!(sheet.focus, 0);
             }
         }
     }
 
-    /// The choice passes over headings, a row or a page at a time, and stays in the list.
+    /// The choice passes over headings, a row or a page at a time. A page stops at the ends;
+    /// a row wraps there.
     #[test]
     fn the_choice_steps_over_headings() {
         let list: Vec<HermesCommand> = ["a", "b", "c"]
@@ -452,8 +554,9 @@ mod tests {
                 ..command(n, HermesCommandGroup::Commands)
             })
             .collect();
-        let mut sheet = Sheet::open(false, &list);
-        let (rows, _) = sheet.rows(&list);
+        let mut sheet = Sheet::open(false, &list, &[]);
+        sheet.show(Tab::Commands, &list, &[]);
+        let (rows, _) = sheet.rows(&list, &[]);
         // # H0, /a, # H1, /b, /c
         assert_eq!(sheet.focus, 1);
         sheet.step(&rows, 1);
@@ -464,5 +567,43 @@ mod tests {
         assert_eq!(sheet.focus, 1);
         sheet.step(&rows, 10);
         assert_eq!(sheet.focus, 4);
+        sheet.next(&rows, false);
+        assert_eq!(sheet.focus, 1, "down from the last is the first");
+        sheet.next(&rows, true);
+        assert_eq!(sheet.focus, 4, "up from the first is the last");
+        sheet.next(&rows, true);
+        assert_eq!(sheet.focus, 3);
+    }
+
+    /// What is unpinned on the Pinned tab keeps its place until the tab is left, and goes
+    /// back to it when pinned again. Elsewhere a pin goes last. A pin Hermes does not offer
+    /// is kept through all of it, and shows again when it is offered.
+    #[test]
+    fn unpinning_can_be_taken_back_in_place() {
+        use HermesCommandGroup::{Commands, Skills};
+        let list = [
+            command("a", Commands),
+            command("b", Commands),
+            command("c", Skills),
+        ];
+        let pins = names(&["c", "gone", "a", "b"]);
+        let mut sheet = Sheet::open(false, &list, &pins);
+        assert_eq!(labels(&sheet, &list, &pins), ["/c", "/a", "/b"]);
+        let fewer = sheet.toggled(&pins, "a");
+        assert_eq!(fewer, ["c", "gone", "b"]);
+        assert_eq!(labels(&sheet, &list, &fewer), ["/c", "/a", "/b"]);
+        let fewest = sheet.toggled(&fewer, "c");
+        let a_back = sheet.toggled(&fewest, "a");
+        assert_eq!(a_back, ["gone", "a", "b"], "c stays out");
+        assert_eq!(sheet.toggled(&fewer, "a"), pins);
+
+        sheet.show(Tab::Commands, &list, &fewer);
+        let last = sheet.toggled(&fewer, "a");
+        assert_eq!(last, ["c", "gone", "b", "a"]);
+        sheet.show(Tab::Pinned, &list, &fewer);
+        assert_eq!(labels(&sheet, &list, &fewer), ["/c", "/b"]);
+
+        let back = [command("gone", Commands), command("b", Commands)];
+        assert_eq!(labels(&sheet, &back, &fewer), ["/gone", "/b"]);
     }
 }

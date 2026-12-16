@@ -35,6 +35,10 @@ pub const DEFAULT_QUICK_REPLIES: [&str; 5] = ["Yes", "No", "Continue", "Tell me 
 /// The id of the main chat.
 pub const MAIN_CHAT: &str = "main";
 
+/// The setting that holds what the owner pinned in a Hermes's command sheet: names, or null
+/// until they change it.
+pub const PINNED: &str = "hermes.pinned";
+
 /// How many of an agent's latest steps are kept to show while it works.
 pub const MAX_STEPS: usize = 3;
 
@@ -376,6 +380,10 @@ pub trait DataProvider {
     /// Changes whenever any setting does (so the app re-applies them).
     fn settings_rev(&self) -> u64 {
         0
+    }
+    /// Why a change to a setting was not kept, once.
+    fn take_setting_error(&mut self) -> Option<String> {
+        None
     }
     /// Whether replies to voice notes are spoken (voice-to-voice); off means speech-to-text.
     fn voice_to_voice(&self) -> bool {
@@ -752,7 +760,7 @@ impl MockProvider {
             pairing: None,
             speaking: false,
             call: None,
-            settings: HashMap::new(),
+            settings: HashMap::from([(PINNED.to_owned(), serde_json::Value::Null)]),
             settings_rev: 0,
             builds: demo_builds(),
             requests: Vec::new(),
@@ -1199,6 +1207,8 @@ impl DataProvider for MockProvider {
             }
             // That Hermes has said which commands it offers.
             "hermes-commands" => self.hermes_commands = demo_hermes_commands(),
+            // As between a profile switch and its settings being read.
+            "pins-unknown" => drop(self.settings.remove(PINNED)),
             // A reply is under way, and can be stopped.
             "replying" => self.replying = true,
             "pairing-failed" => {
