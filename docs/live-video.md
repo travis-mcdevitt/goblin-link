@@ -23,6 +23,9 @@ sees the caller's network address. See [SECURITY.md](../SECURITY.md).
 * The daemon sends only Opus on SSRC 100 and keyframe feedback from 101.
   It accepts Opus on 200 and H.264 on 201. The Opus clock advances by 960
   per 20 ms. The microphone and speaker use 480 samples at 24 kHz.
+  The recorder supplies 40 ms blocks, sometimes several together. The
+  send loop holds up to 160 ms in order, drops the oldest excess and
+  clears pending samples during mute and assistant playback.
 * The normal audio call remains available before JOIN. After any attempted
   JOIN a fallback requires an acknowledged end-call. A muted or cancelled
   attempt never redials. Losing the media path during a call ends it.
@@ -119,6 +122,9 @@ native UI at 1024 × 768 against the IPC server
 with fixture replies. The real daemon call loop, speaker worker, private
 video socket, FFmpeg and SDL run together. A synthetic peer exchanges PCM
 at 20 ms intervals and sends a moving 448 × 768 H.264 pattern at 25 fps.
+Two follow-up phrases arrive in bursts of three 40 ms recorder blocks.
+The test checks that all 36 packets of each phrase survive, that speaker
+echo is suppressed and that quiet incoming audio lets capture resume.
 The peer pauses pictures for five seconds and resumes with an IDR. The
 test checks muted silence, resumed microphone input, speaker progress during
 the gap, loss and recovery of the live state, interruption, hang-up, cleanup
@@ -132,7 +138,9 @@ from a 20 ms send interval during five seconds of video and five seconds
 without new pictures. The allowed increase is 10 ms. It also checks
 interruption to microphone reopening under 100 ms and hang-up under one
 second. The fake peer bypasses the live network and codecs for audio.
-The separate SDK interop test covers encrypted media and Opus.
+The separate SDK interop test covers encrypted media and Opus. Its
+synthetic peer replies three times, each time only after decoding speech
+followed by 200 ms of quiet. This does not measure provider turn detection.
 
 ## Brick decoder measurement
 

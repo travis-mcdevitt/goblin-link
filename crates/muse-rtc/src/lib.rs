@@ -258,7 +258,7 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/live-sim");
-        for kind in ["udp", "tcp", "both", "timing"] {
+        for kind in ["udp", "tcp", "both", "timing", "turns"] {
             let mut peer = Command::new("python3")
                 .args(["-B", "../../tools/sim-live-video.py", kind])
                 .env("PYTHONPATH", "packages:linux/src:linux/tests")
@@ -284,6 +284,8 @@ mod tests {
             let mut audio = 0;
             let mut video = 0;
             let paced = kind == "timing";
+            let conversation = kind == "turns";
+            let mut replies = [0; 3];
             let mut n = 0;
             let mut tick = tokio::time::interval(Duration::from_millis(20));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -292,12 +294,22 @@ mod tests {
             let mut underruns = 0;
             let mut picture_bytes = 0;
             let mut pending = Playout::default();
-            while n < if paced { 500 } else { 10 } {
+            while n < if conversation {
+                360
+            } else if paced {
+                500
+            } else {
+                10
+            } {
                 tokio::select! {
                     _=tick.tick()=>{
-                        let samples=std::array::from_fn(|i| ((i as f32/8.).sin()*9000.) as i16);
+                        let samples = if conversation && n % 120 >= 40 {
+                            [0; 480]
+                        } else {
+                            std::array::from_fn(|i| ((i as f32/8.).sin()*9000.) as i16)
+                        };
                         m.send_audio(&samples,||true).await.unwrap();
-                        if !paced {m.request_keyframe().await.unwrap();}
+                        if !paced && !conversation {m.request_keyframe().await.unwrap();}
                         if paced {
                             let out=pending.tick();
                             if !out.is_empty() {
@@ -312,7 +324,13 @@ mod tests {
                         n+=1;
                     }
                     ev=m.receive()=>match ev.expect("connected"){
-                        Event::Audio(pcm)=>{assert_eq!(pcm.len(),480);if pcm.iter().any(|x|*x!=0){audio+=1;pending.push(pcm);}}
+                        Event::Audio(pcm)=>{
+                            assert_eq!(pcm.len(),480);
+                            if conversation && pcm.iter().any(|x|x.unsigned_abs()>1000) {
+                                replies[n / 120] += 1;
+                            }
+                            if pcm.iter().any(|x|*x!=0){audio+=1;pending.push(pcm);}
+                        }
                         Event::Video(unit)=>{if video==0{assert!(unit.idr)}video+=1;picture_bytes+=unit.bytes.len();}
                         Event::Skip=>{}
                     }
@@ -321,6 +339,11 @@ mod tests {
             assert!(m.send_audio(&[0; 480], || false).await.is_none());
             assert!(peer.wait().unwrap().success(), "{kind}");
             assert!(audio > 0 && video > 0, "{kind}");
+            if conversation {
+                eprintln!("SDK peer reply frames by turn: {replies:?}, pictures: {video}");
+                assert!(replies.iter().all(|n| (33..=38).contains(n)));
+                assert_eq!(video, 180);
+            }
             if paced {
                 eprintln!("{playout} simulated playout ticks, {underruns} underruns, {video} pictures, {} bit/s",picture_bytes*8/5);
                 eprintln!("First audio at tick {first:?}");

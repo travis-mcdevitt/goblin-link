@@ -24,6 +24,10 @@ const ENDPOINT: &str = "/voice/calls/media-endpoint";
 const JOIN: &str = "/voice/calls/join";
 const END: &str = "/voice/end-call";
 const TICK: Duration = Duration::from_millis(20);
+// Recorder periods can deliver several 40 ms reads together. Allow up
+// to 160 ms, then drop the oldest samples rather than growing the delay.
+const CAPTURE_BLOCKS: usize = 4;
+const MAX_CAPTURE: usize = CAPTURE_BLOCKS * super::FRAME_SAMPLES;
 
 /// Observe the pairing file without reading or copying its secrets.
 #[derive(Clone, PartialEq, Eq)]
@@ -247,7 +251,7 @@ impl Request<'_> {
         if !(self.valid)() {
             return "pairing_changed".into();
         }
-        let (tx, mic) = mpsc::channel(2);
+        let (tx, mic) = mpsc::channel(CAPTURE_BLOCKS);
         let Ok(_mic) = Mic::start(self.platform, tx) else {
             return "No microphone".into();
         };
@@ -343,14 +347,9 @@ async fn pump(
             speaker.flush();
             input.clear();
         }
-        while let Ok(bytes) = mic.try_recv() {
-            // arecord produces 40 ms. Keep only the freshest complete capture.
-            input.clear();
-            input.extend(
-                bytes
-                    .chunks_exact(2)
-                    .map(|v| i16::from_le_bytes([v[0], v[1]])),
-            );
+        for _ in 0..CAPTURE_BLOCKS {
+            let Ok(bytes) = mic.try_recv() else { break };
+            queue_capture(&mut input, &bytes);
         }
         if mic.is_closed() {
             return "Microphone stopped".into();
@@ -412,6 +411,18 @@ impl Drop for Output {
             s.stop();
         }
     }
+}
+
+fn queue_capture(input: &mut VecDeque<i16>, bytes: &[u8]) {
+    // One read spans two RTP packets. An early next read must not erase
+    // the second half or any other unsent samples in the same burst.
+    let samples = bytes.chunks_exact(2);
+    if samples.len() > MAX_CAPTURE {
+        return;
+    }
+    let excess = (input.len() + samples.len()).saturating_sub(MAX_CAPTURE);
+    input.drain(..excess);
+    input.extend(samples.map(|v| i16::from_le_bytes([v[0], v[1]])));
 }
 
 fn mic_frame(input: &mut VecDeque<i16>, gated: bool) -> [i16; 480] {

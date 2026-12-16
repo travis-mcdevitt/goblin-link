@@ -191,12 +191,12 @@ async fn exercise() {
         valid: &|| true,
         limit: Duration::from_secs(1),
     };
-    let (mic_tx, mic) = mpsc::channel(2);
+    let (mic_tx, mic) = mpsc::channel(CAPTURE_BLOCKS);
     let (sent, outgoing) = mpsc::channel(8);
     let (inbound, events) = mpsc::channel(8);
     let peer = SyntheticPeer {
         events,
-        mic: mic_tx,
+        mic: None,
         sent,
     };
     let observer = &*fixture;
@@ -208,7 +208,7 @@ async fn exercise() {
             Some(pump(peer, relay, control, mic, speaker, observer, &|| true).await)
         },
     );
-    let controls = drive_controls(&mut input, &sink, &frames, inbound, outgoing);
+    let controls = drive_controls(&mut input, &sink, &frames, inbound, outgoing, mic_tx);
     let (reason, (end, last_sent)) = tokio::join!(session, controls);
     assert_eq!(reason.as_deref(), Some("local_end"));
     println!("F2 to media stop: {:?}", end.elapsed());
@@ -275,6 +275,7 @@ async fn drive_controls(
     frames: &[Vec<u8>],
     inbound: mpsc::Sender<Event>,
     mut outgoing: mpsc::Receiver<bool>,
+    capture: mpsc::Sender<Vec<u8>>,
 ) -> (Instant, Instant) {
     let mut last = Instant::now();
     let mut last_sent = None;
@@ -284,6 +285,10 @@ async fn drive_controls(
     let mut interrupted = None;
     let mut bytes_at_gap = 0;
     let mut after_flush = None;
+    let mut followups = [0; 2];
+    let voice: Vec<_> = (0..960)
+        .flat_map(|i| (((i as f32 * 0.05).sin() * 7000.0) as i16).to_le_bytes())
+        .collect();
     while let Some(audible) = outgoing.recv().await {
         let now = Instant::now();
         let interval = now.duration_since(last);
@@ -308,13 +313,36 @@ async fn drive_controls(
                 .await
                 .unwrap();
         }
-        if tick >= 125 {
-            inbound.send(Event::Audio(vec![5000; 480])).await.unwrap();
+        // The first turn has regular 40 ms reads. Model a recorder delivering
+        // three complete reads together after playback starts. Speech at
+        // the mic during a reply represents speaker echo and must be gated.
+        let replying = matches!(tick, 126..=173 | 258..=305 | 390..);
+        let talking = matches!(tick, 0..=123 | 210..=245 | 342..=377);
+        let blocks = if (126..750).contains(&tick) { 3 } else { 1 };
+        if tick % (2 * blocks) == 0 {
+            for _ in 0..blocks {
+                let block = if talking || replying {
+                    voice.clone()
+                } else {
+                    vec![0; 1920]
+                };
+                capture.try_send(block).unwrap();
+            }
         }
+        // Quiet packets continue between the three assistant replies.
+        let level = if replying { 5000 } else { 45 };
+        inbound.send(Event::Audio(vec![level; 480])).await.unwrap();
         match tick {
             30..=74 | 108..=124 => assert!(audible),
             75 | 100 => writeln!(input, "f1").unwrap(),
-            83..=99 | 135..=499 => assert!(!audible),
+            83..=99 | 135..=173 | 267..=305 | 399..=499 => assert!(!audible),
+            211..=246 => followups[0] += usize::from(audible),
+            343..=378 => followups[1] += usize::from(audible),
+            247..=257 | 379..=389 => assert!(!audible),
+            390 => {
+                println!("Follow-up speech delivered (20 ms frames out of 36 each): {followups:?}");
+                assert_eq!(followups, [36, 36]);
+            }
             500 => bytes_at_gap = sink.metadata().unwrap().len(),
             749 => {
                 let bytes = sink.metadata().unwrap().len() - bytes_at_gap;

@@ -97,6 +97,35 @@ async fn cleanup_is_once_and_fallback_requires_ack() {
 }
 
 #[test]
+fn capture_keeps_unsent_halves_in_order_and_bounds_delay() {
+    let mut pcm = VecDeque::new();
+    let block = |v: i16| {
+        [
+            v.to_le_bytes().repeat(480),
+            (v + 1).to_le_bytes().repeat(480),
+        ]
+        .concat()
+    };
+    queue_capture(&mut pcm, &block(1));
+    assert_eq!(mic_frame(&mut pcm, false), [1; 480]);
+    for n in [3, 5, 7] {
+        queue_capture(&mut pcm, &block(n));
+    }
+    for n in 2..=8 {
+        assert_eq!(mic_frame(&mut pcm, false), [n; 480]);
+    }
+    assert_eq!(mic_frame(&mut pcm, false), [0; 480]);
+    for n in [1, 3, 5, 7, 9] {
+        queue_capture(&mut pcm, &block(n));
+    }
+    assert_eq!(pcm.len(), MAX_CAPTURE);
+    assert_eq!(mic_frame(&mut pcm, false), [3; 480]);
+    assert_eq!(mic_frame(&mut pcm, true), [0; 480]);
+    assert!(pcm.is_empty());
+    assert_eq!(mic_frame(&mut pcm, false), [0; 480]);
+}
+
+#[test]
 fn silence_barge_and_playout_are_bounded() {
     let mut audio = Audio::default();
     let now = Instant::now();
@@ -218,7 +247,7 @@ async fn dial_can_be_muted_or_cancelled_before_noise_is_ready() {
 
 struct SyntheticPeer {
     events: mpsc::Receiver<Event>,
-    mic: mpsc::Sender<Vec<u8>>,
+    mic: Option<mpsc::Sender<Vec<u8>>>,
     sent: mpsc::Sender<bool>,
 }
 impl Duplex for SyntheticPeer {
@@ -233,9 +262,9 @@ impl Duplex for SyntheticPeer {
         assert!(valid());
         self.sent.try_send(samples.iter().any(|s| *s != 0)).unwrap();
         // Keep the synthetic microphone loud, even while it is locally gated.
-        self.mic
-            .try_send(5000i16.to_le_bytes().repeat(960))
-            .unwrap();
+        if let Some(mic) = &self.mic {
+            mic.try_send(5000i16.to_le_bytes().repeat(480)).unwrap();
+        }
         Some(())
     }
     fn needs_keyframe(&self) -> bool {
@@ -302,7 +331,7 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
     let (inbound, events) = mpsc::channel(32);
     let peer = SyntheticPeer {
         events,
-        mic: mic_tx,
+        mic: Some(mic_tx),
         sent,
     };
     let session = call.drive(
