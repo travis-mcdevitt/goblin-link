@@ -62,6 +62,58 @@ fn config(sim: &SimVm) -> SessionConfig {
 }
 
 #[tokio::test]
+async fn an_unregistered_session_cannot_request_a_muse_name() {
+    let sim = SimVm::start(Script::default()).await;
+    let mut cfg = config(&sim);
+    cfg.register_device = false;
+    let session = LinkSession::connect(cfg, Recorder::new()).await.unwrap();
+    assert_eq!(session.read_muse_name().await, None);
+    assert!(sim.requests().is_empty());
+    session.request_stop();
+    sim.shutdown();
+}
+
+#[tokio::test]
+async fn malformed_gadget_names_leave_commands_working() {
+    use muse_proto::ServiceType::Gadget;
+    for body in [
+        b"{".to_vec(),
+        br#"{"result":["not an object"]}"#.to_vec(),
+        br#"[{"muse_name":"wrong envelope"}]"#.to_vec(),
+        br#"{"result":{"muse_name":"hidden\t"}}"#.to_vec(),
+        br#"{"muse_name":"wrong level"}"#.to_vec(),
+        br#"{"result":{"name":"wrong field"}}"#.to_vec(),
+        br#"{"result":{"muse_name":42}}"#.to_vec(),
+        br#"{"result":{"muse_name":"  "}}"#.to_vec(),
+        br#"{"result":{"muse_name":"two\nlines"}}"#.to_vec(),
+        json!({"result":{"muse_name":"x".repeat(65)}})
+            .to_string()
+            .into_bytes(),
+    ] {
+        let sim = SimVm::start(Script {
+            gadget_me: Some((200, body)),
+            ..Script::default()
+        })
+        .await;
+        let session = LinkSession::connect(config(&sim), Recorder::new())
+            .await
+            .unwrap();
+        session.wait_registered().await.unwrap();
+        assert_eq!(session.read_muse_name().await, None);
+        assert_eq!(
+            sim.requests(),
+            [
+                (Gadget, "/api/gadget/control".into()),
+                (Gadget, "/api/gadget/me".into()),
+            ]
+        );
+        assert_eq!(sim.invoke("device.health", json!({})).await["ok"], true);
+        session.request_stop();
+        session.wait_closed().await;
+    }
+}
+
+#[tokio::test]
 async fn registers_with_the_vm() {
     let sim = SimVm::start(Script::default()).await;
     let session = LinkSession::connect(config(&sim), Recorder::new())
@@ -116,7 +168,7 @@ async fn chat_send_then_streamed_reply_then_done() {
             json!({"type":"event","event":"task.status",
                    "payload":{"session_id":"main","reply_to_message_id":"u1","status":"completed"}}),
         ],
-        subscribe_known: true,
+        ..Script::default()
     };
     let sim = SimVm::start(script).await;
     let session = LinkSession::connect(config(&sim), Recorder::new())

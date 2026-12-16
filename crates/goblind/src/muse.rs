@@ -84,18 +84,12 @@ impl Link {
         }
     }
 
-    /// The agent's name and avatar, as far as it gives them.
+    /// Keep the existing avatar source independent of the Gadget name lookup.
     pub(crate) async fn identity(&self) -> Option<(Option<String>, Option<AvatarInfo>)> {
         match self.session.request("GET", "/identity", &[], &[]).await {
             Ok((status, body)) if (200..300).contains(&status) => {
                 let identity = body.get("result").unwrap_or(&body);
-                let name = identity
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty() && n.chars().count() <= 64)
-                    .map(str::to_owned);
-                Some((name, crate::avatar::parse(identity)))
+                Some((None, crate::avatar::parse(identity)))
             }
             Ok((status, _)) => {
                 log::info!("identity returned HTTP {status}");

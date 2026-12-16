@@ -169,6 +169,13 @@ Message flow the async client implements on top: device→VM `link.register`
 (capabilities) then a `link.result` per invoke; VM→device the register ACK,
 `link.invoke` requests, and events such as `link.unpaired`.
 
+After the registration ACK, the daemon asks once per connection for
+`GET /api/gadget/me` on service `gadget` (6), as in the
+[Linux SDK](https://github.com/facebookincubator/muse-gadget-sdk/pull/501).
+Only `result.muse_name` supplies the display name. A missing, malformed or
+denied response leaves the name at `Muse` without a retry. The separate
+`/identity` request still supplies avatar metadata only.
+
 ### JSON parity
 
 Decoding uses `serde_json`, which (unlike CPython's `json`) rejects `NaN`/
