@@ -5412,7 +5412,7 @@ mod voice_tests {
         let data = tmp.path().join("data");
         assert_eq!(
             read(data.join("profiles/test/settings.json")),
-            json!({"hermes.show_steps": false})
+            json!({"hermes.show_steps": false, "hermes.pinned": null})
         );
         rename_profile(&state, "test", "den", false).unwrap();
         let error = dispatch(state.clone(), set("hermes.show_steps", true))
@@ -5425,7 +5425,7 @@ mod voice_tests {
         );
         assert_eq!(
             read(data.join("profiles/den/settings.json")),
-            json!({"hermes.show_steps": false}),
+            json!({"hermes.show_steps": false, "hermes.pinned": null}),
             "the renamed profile keeps it"
         );
         dispatch(state.clone(), set("haptics.enabled", false))
