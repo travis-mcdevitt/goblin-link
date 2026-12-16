@@ -194,11 +194,7 @@ async fn exercise() {
     let (mic_tx, mic) = mpsc::channel(CAPTURE_BLOCKS);
     let (sent, outgoing) = mpsc::channel(8);
     let (inbound, events) = mpsc::channel(8);
-    let peer = SyntheticPeer {
-        events,
-        mic: None,
-        sent,
-    };
+    let peer = SyntheticPeer { events, sent };
     let observer = &*fixture;
     let session = call.drive(
         &mut cmds,

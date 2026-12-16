@@ -314,6 +314,7 @@ async fn pump(
     let mut input = VecDeque::new();
     let mut audio = Audio::default();
     let mut interrupt = 0;
+    let mut was_speaking = false;
     let mut last_picture = start;
     loop {
         let packet = tokio::select! {
@@ -340,12 +341,14 @@ async fn pump(
         if active.elapsed() >= IDLE_TIMEOUT {
             return "idle_timeout".into();
         }
-        let controls = *control.borrow_and_update();
+        let (controls, changed) = {
+            let state = control.borrow_and_update();
+            (*state, state.has_changed())
+        };
         if interrupt != controls.interrupt {
             interrupt = controls.interrupt;
             audio.barge(now);
             speaker.flush();
-            input.clear();
         }
         for _ in 0..CAPTURE_BLOCKS {
             let Ok(bytes) = mic.try_recv() else { break };
@@ -359,7 +362,12 @@ async fn pump(
             speaker.flush();
         }
         let speaking = audio.speaking(now);
-        let samples = mic_frame(&mut input, controls.muted || speaking);
+        // Reads queued before unmute, interrupt or the end of the echo
+        // tail may still contain private speech or playback. Drain them
+        // as silence. Only fresh capture can start the next turn.
+        let gated = controls.muted || changed || speaking || was_speaking;
+        let samples = mic_frame(&mut input, gated);
+        was_speaking = speaking;
         if speaking || samples.iter().any(|s| s.unsigned_abs() > 1000) {
             active = now;
         }

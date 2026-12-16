@@ -247,7 +247,6 @@ async fn dial_can_be_muted_or_cancelled_before_noise_is_ready() {
 
 struct SyntheticPeer {
     events: mpsc::Receiver<Event>,
-    mic: Option<mpsc::Sender<Vec<u8>>>,
     sent: mpsc::Sender<bool>,
 }
 impl Duplex for SyntheticPeer {
@@ -261,10 +260,6 @@ impl Duplex for SyntheticPeer {
     ) -> Option<()> {
         assert!(valid());
         self.sent.try_send(samples.iter().any(|s| *s != 0)).unwrap();
-        // Keep the synthetic microphone loud, even while it is locally gated.
-        if let Some(mic) = &self.mic {
-            mic.try_send(5000i16.to_le_bytes().repeat(480)).unwrap();
-        }
         Some(())
     }
     fn needs_keyframe(&self) -> bool {
@@ -326,14 +321,15 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         valid: &|| true,
         limit: Duration::from_secs(1),
     };
-    let (mic_tx, mic) = mpsc::channel(2);
+    let (mic_tx, mic) = mpsc::channel(CAPTURE_BLOCKS);
+    let capture = |sample: i16| {
+        mic_tx
+            .try_send(sample.to_le_bytes().repeat(super::super::FRAME_SAMPLES))
+            .unwrap();
+    };
     let (sent, mut outgoing) = mpsc::channel(32);
     let (inbound, events) = mpsc::channel(32);
-    let peer = SyntheticPeer {
-        events,
-        mic: Some(mic_tx),
-        sent,
-    };
+    let peer = SyntheticPeer { events, sent };
     let session = call.drive(
         &mut cmds,
         false,
@@ -354,13 +350,22 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
                 .unwrap();
         }
         assert_eq!(outgoing.recv().await, Some(false));
+        capture(5000);
         assert_eq!(outgoing.recv().await, Some(true));
         tx.send(CallCmd::Mute(true)).await.unwrap();
         for _ in 0..3 {
             assert_eq!(outgoing.recv().await, Some(false));
         }
         drop(display);
+        // The recorder finished a burst while muted, before the next tick.
+        // Nothing from it can survive unmute, even if it filled the channel.
+        for _ in 0..CAPTURE_BLOCKS {
+            capture(7000);
+        }
         tx.send(CallCmd::Mute(false)).await.unwrap();
+        assert_eq!(outgoing.recv().await, Some(false));
+        assert_eq!(outgoing.recv().await, Some(false));
+        capture(5000);
         assert_eq!(outgoing.recv().await, Some(true));
         for _ in 0..20 {
             inbound.send(Event::Audio(vec![5000; 480])).await.unwrap();
@@ -368,9 +373,16 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         while !output.metadata().is_ok_and(|m| m.len() >= 960) {
             assert_eq!(outgoing.recv().await, Some(false));
         }
+        // Discard queued speaker echo on interrupt, too.
+        for _ in 0..CAPTURE_BLOCKS {
+            capture(8000);
+        }
         let barge = Instant::now();
         tx.send(CallCmd::BargeIn).await.unwrap();
-        while outgoing.recv().await == Some(false) {}
+        assert_eq!(outgoing.recv().await, Some(false));
+        capture(5000);
+        capture(5000);
+        assert_eq!(outgoing.recv().await, Some(true));
         assert!(barge.elapsed() < Duration::from_millis(100));
         let after = output.metadata().unwrap().len();
         for _ in 0..3 {

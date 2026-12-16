@@ -25,7 +25,9 @@ sees the caller's network address. See [SECURITY.md](../SECURITY.md).
   per 20 ms. The microphone and speaker use 480 samples at 24 kHz.
   The recorder supplies 40 ms blocks, sometimes several together. The
   send loop holds up to 160 ms in order, drops the oldest excess and
-  clears pending samples during mute and assistant playback.
+  clears pending samples during mute and assistant playback. The transition
+  tick discards queued reads on unmute, interruption and expiry of the echo
+  tail, so audio already buffered while gated cannot start another turn.
 * The normal audio call remains available before JOIN. After any attempted
   JOIN a fallback requires an acknowledged end-call. A muted or cancelled
   attempt never redials. Losing the media path during a call ends it.
