@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run in a container: package fixture binaries, never build or install on a device."""
+import json
 import hashlib
 import os
 from pathlib import Path
@@ -49,6 +50,9 @@ with tempfile.TemporaryDirectory() as tmp:
     pak = root / "target/pak/Goblin Link.pak"
     for name in licenses:
         assert (pak / name).read_bytes() == (source / name).read_bytes()
+    data = json.loads((pak / "pak.json").read_text())
+    tag = data["version"]
+    assert (pak / "WHATS-NEW.txt").read_text() == f"Goblin Link {tag}\n\n{data['changelog'][tag].strip()}\n"
     adapters = sorted(p.parent.name for p in (root / "platforms").glob("*/platform.toml"))
     assert sorted(p.name for p in (pak / "platforms").iterdir()) == adapters
     assert not any(p.is_symlink() for p in pak.rglob("*"))

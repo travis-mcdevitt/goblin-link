@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run in a container: the release workflow's checks and version numbering, without GitHub."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 REPO = "owner/goblin-link"
 CARGO = (source / "Cargo.toml").read_text(encoding="utf-8")
 PAK = (source / "pak.json").read_text(encoding="utf-8")
+DEV = (source / "RELEASE-NOTES.txt").read_text(encoding="utf-8")
 CURRENT = release.cargo_version(CARGO)
 assert release.PLAIN.fullmatch(CURRENT), f"main's version {CURRENT} is not plain"
 # The plugin is released with the handheld's side, from the same commit, under the same number.
@@ -57,7 +59,7 @@ ENVIRONMENT = {"name": "release", "protection_rules": [
 
 def facts(tags=("v0.1.0", f"v{CURRENT}"), runs=(run(100), RELEASE),
           main=(CARGO, PAK), commit=(CARGO, PAK), environment=ENVIRONMENT):
-    return {"main_cargo": main[0], "main_pak": main[1], "commit_cargo": commit[0],
+    return {"dev_notes": DEV, "main_cargo": main[0], "main_pak": main[1], "commit_cargo": commit[0],
             "commit_pak": commit[1], "tags": list(tags),
             "ci_runs": {"total_count": len(runs), "workflow_runs": list(runs)},
             "environment": environment}
@@ -77,12 +79,14 @@ def refused(why, channel, f, on_main=True, contains_main=True, commit=SHA, repo=
 version, notes, ci_run = release.plan("dev", SHA, facts(), True, False, REPO)
 assert version == f"{CURRENT}-dev.1", version
 assert ci_run == f"https://github.com/{REPO}/actions/runs/100", ci_run
-assert SHA in notes and f"https://github.com/{REPO}/tree/{SHA}/hermes-plugin" in notes
+assert notes == f"Goblin Link v{version}\n\n{DEV.strip()}\n"
+for invalid in [None, "", " ", "a" * 2049, "bad\x00notes"]:
+    refused("release notes", "dev", {**facts(), "dev_notes": invalid})
 tags = ["v0.1.0", f"v{CURRENT}", f"v{CURRENT}-dev.1", f"v{CURRENT}-dev.9", f"v{CURRENT}-dev.10",
         f"v{CURRENT}-dev.x", f"v{CURRENT}-dev.10.1", f"{CURRENT}-dev.40", "v0.0.9-dev.50"]
 version, _, _ = release.plan("dev", SHA, facts(tags=tags), True, False, REPO)
 assert version == f"{CURRENT}-dev.11", version
-# A dev build sorts above its stable version and below the next one, as the store compares.
+# Older stores can treat the suffix as a fourth number.
 store = [int(n) for n in re.split(r"[.-]", version) if n.isdigit()]
 assert store[:3] == [int(n) for n in CURRENT.split(".")] and store[3] == 11
 
@@ -98,8 +102,7 @@ refused("its latest run is failure", "dev", facts(runs=[run(100, "failure"), REL
 commit = with_version(NEXT)
 pr_run = [run(100, event="pull_request", branch="release-0.2")]
 version, notes, _ = release.plan("stable", SHA, facts(commit=commit, runs=pr_run), False, True, REPO)
-assert version == NEXT and notes.startswith("What changed.\n") and SHA in notes, notes
-assert f"https://github.com/{REPO}/tree/{SHA}/hermes-plugin" in notes
+assert version == NEXT and notes == f"Goblin Link v{NEXT}\n\nWhat changed.\n", notes
 
 # stable refusals, one for each thing the issue names and the rest the script checks.
 refused(f"pak.json says v{NEXT}1, Cargo.toml says {NEXT}", "stable",
@@ -158,13 +161,11 @@ refused("unknown channel", "beta", facts())
 refused("pak.json is not JSON", "stable", facts(commit=(commit[0], "{")))
 refused("Cargo.toml has no workspace version", "stable", facts(commit=("[package]\n", commit[1])))
 
-# Step outputs: the notes cannot close their own block.
-text = release.outputs("1.2.0", "line\nEOF\n", "https://example/1")
-head, rest = text.split("notes<<", 1)
-delimiter, rest = rest.split("\n", 1)
-assert head == "version=1.2.0\ntag=v1.2.0\nci_run=https://example/1\n", text
-assert rest == f"line\nEOF\n{delimiter}\n", text
-assert len(delimiter) > 20 and f"<<{delimiter}\n" not in release.outputs("1.2.0", "", "")
+# Notes are data. Only their digest may appear in a step output.
+unsafe_text = "line\nEOF\n::warning::text\n"
+text = release.outputs("1.2.0", unsafe_text, "https://example/1")
+assert text == ("version=1.2.0\ntag=v1.2.0\nci_run=https://example/1\n"
+                f"notes_sha256={hashlib.sha256(unsafe_text.encode()).hexdigest()}\n")
 # An error that quotes a file cannot start a workflow command on a line of its own.
 assert release.error("v1\n::add-mask::x 100%\r") == "::error::v1%0A::add-mask::x 100%25%0D"
 
@@ -175,6 +176,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (folder / side).mkdir()
         (folder / side / "Cargo.toml").write_text(cargo)
         (folder / side / "pak.json").write_text(pak)
+    (folder / "commit/RELEASE-NOTES.txt").write_text(DEV)
     (folder / "tags.txt").write_text(f"v0.1.0\nv{CURRENT}\nv{CURRENT}-dev.2\n")
     (folder / "ci-runs.json").write_text(json.dumps(facts()["ci_runs"]))
     (folder / "environment.json").write_text(json.dumps(ENVIRONMENT))
@@ -184,7 +186,7 @@ with tempfile.TemporaryDirectory() as tmp:
                           capture_output=True, text=True)
     assert done.returncode == 0 and done.stdout.startswith(
         f"version={CURRENT}-dev.3\ntag=v{CURRENT}-dev.3\n"
-        f"ci_run=https://github.com/{REPO}/actions/runs/100\nnotes<<"), done
+        f"ci_run=https://github.com/{REPO}/actions/runs/100\nnotes_sha256="), done
     done = subprocess.run([*script, "stable", SHA, tmp], env=env, capture_output=True, text=True)
     assert done.returncode == 1 and done.stdout == "" and done.stderr == (
         f"::error::{SHA} does not contain main's latest commit: update the PR\n"), done
@@ -195,12 +197,17 @@ with tempfile.TemporaryDirectory() as tmp:
 # stamp: the job's own copy reports the dev version, and a --locked build still accepts it.
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
-    for name in ("Cargo.toml", "Cargo.lock", "pak.json"):
+    for name in ("Cargo.toml", "Cargo.lock", "pak.json", "RELEASE-NOTES.txt"):
         shutil.copyfile(source / name, root / name)
     release.stamp(root, f"{CURRENT}-dev.3")
     assert release.cargo_version((root / "Cargo.toml").read_text()) == f"{CURRENT}-dev.3"
     stamped = json.loads((root / "pak.json").read_text())
-    assert stamped == {**json.loads(PAK), "version": f"v{CURRENT}-dev.3"}
+    expected = json.loads(PAK)
+    expected["version"] = f"v{CURRENT}-dev.3"
+    expected["changelog"][expected["version"]] = DEV.strip()
+    assert stamped == expected
+    _, approved, _ = release.plan("dev", SHA, facts(tags=[f"v{CURRENT}", f"v{CURRENT}-dev.2"]), True, False, REPO)
+    assert release.packaged_notes(root) == approved
     members = {p.parent.name for p in (source / "crates").glob("*/Cargo.toml")}
     before = tomllib.loads((source / "Cargo.lock").read_text())["package"]
     after = tomllib.loads((root / "Cargo.lock").read_text())["package"]
@@ -227,9 +234,10 @@ with tempfile.TemporaryDirectory() as tmp:
             f'[[package]]\nname = "other"\nversion = "0.9.0"\n{registry}')
     (root / "Cargo.lock").write_text(lock)
     (root / "pak.json").write_text('{"version": "v1.2.3"}')
+    (root / "RELEASE-NOTES.txt").write_text("New.")
     release.stamp(root, "1.2.3-dev.1")
     assert (root / "Cargo.lock").read_text() == lock.replace(
         'name = "app"\nversion = "1.2.3"', 'name = "app"\nversion = "1.2.3-dev.1"')
-    assert json.loads((root / "pak.json").read_text()) == {"version": "v1.2.3-dev.1"}
+    assert json.loads((root / "pak.json").read_text()) == {"version": "v1.2.3-dev.1", "changelog": {"v1.2.3-dev.1": "New."}}
 
 print("release checks: ok")

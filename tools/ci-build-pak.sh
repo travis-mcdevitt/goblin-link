@@ -21,7 +21,18 @@ export PATH
 cargo install --locked --version "$CARGO_ZIGBUILD_VERSION" cargo-zigbuild
 
 cd "$HERE"
-# A folder that does not exist, so build-device.sh always uses the SDL2 stand-in.
-GOBLIN_SYSROOT="$TMP/no-handheld-libraries" tools/build-device.sh
-cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblind -p goblinctl
+# Use the link stub, never a handheld's libraries. Only the stamped
+# development build includes the experimental call transport.
+export GOBLIN_SYSROOT="$TMP/no-handheld-libraries"
+if [ "${GOBLIN_CHANNEL:-stable}" = dev ]; then
+    grep -Eq '"version": "v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+"' pak.json
+    tools/build-device.sh --live-video
+    cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblinctl
+    cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblind --features live-video
+    grep -aq '/voice/calls/join' target/aarch64-unknown-linux-gnu/release/goblind
+    grep -aq 'voice.live_video' target/aarch64-unknown-linux-gnu/release/goblin-ui
+else
+    tools/build-device.sh
+    cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblind -p goblinctl
+fi
 tools/package-pak.sh --zip

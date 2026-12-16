@@ -6,7 +6,7 @@
 # sysroot/tg5040/lib (gitignored), and without one a stand-in. At runtime the device uses its
 # own /usr/trimui/lib via LD_LIBRARY_PATH (set by the pak launch script).
 #
-# Usage: tools/build-device.sh [--debug]
+# Usage: tools/build-device.sh [--debug | --live-video]
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -32,8 +32,13 @@ export RUSTFLAGS="-L native=$SYSROOT ${RUSTFLAGS:-}"
 export SDL2_NO_PKG_CONFIG=1
 
 cd "$HERE"
+if [ "${1:-}" = --live-video ]; then
+    set -- --features goblin-ui/live-video
+else
+    set --
+fi
 # shellcheck disable=SC2086
-cargo zigbuild --locked $PROFILE_FLAG --target "$TARGET" -p goblin-ui -p goblin-platform --bin goblin-ui --bin goblin-nextui-power
+cargo zigbuild --locked $PROFILE_FLAG --target "$TARGET" -p goblin-ui -p goblin-platform --bin goblin-ui --bin goblin-nextui-power "$@"
 
 # cargo-zigbuild drops the glibc suffix from the output directory name.
 OUT="$HERE/target/aarch64-unknown-linux-gnu/$PROFILE_DIR/goblin-ui"
