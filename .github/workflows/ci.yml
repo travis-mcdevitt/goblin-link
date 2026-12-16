@@ -34,6 +34,10 @@ jobs:
           ubuntu:24.04 sh tools/test-container-runner.sh
       - name: Test
         run: tools/test-in-container.sh --locked --workspace
+      - name: Lint and test experimental video
+        run: |
+          cargo clippy --locked --workspace --all-targets --features goblind/live-video,goblin-ui/live-video -- -D warnings
+          tools/test-in-container.sh --locked --workspace --features goblind/live-video,goblin-ui/live-video
       - name: Hermes plugin tests
         # The plugin supports websockets 13 to 17, which name the frame limit differently:
         # run every test on the newest, and the frame test again on the oldest line we ship.
@@ -92,3 +96,26 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  dev-pak:
+    # Verify the experimental package in its own checkout. Never upload a CI stamp.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-unknown-linux-gnu
+      - name: Build and verify a stamped development Pak
+        env:
+          GOBLIN_CHANNEL: dev
+        run: |
+          version=$(python3 -c 'from pathlib import Path; from tools.release import cargo_version; print(cargo_version(Path("Cargo.toml").read_text()))')
+          python3 tools/release.py stamp "$version-dev.1"
+          tools/ci-build-pak.sh
+          python3 tools/release.py notes > "$RUNNER_TEMP/expected.txt"
+          unzip -p target/pak/Goblin.Link.pak.zip WHATS-NEW.txt | cmp - "$RUNNER_TEMP/expected.txt"
+          (cd "target/pak/Goblin Link.pak" && sha256sum -c SHA256SUMS)

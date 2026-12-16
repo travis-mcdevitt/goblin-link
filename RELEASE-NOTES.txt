@@ -1,4 +1,4 @@
-Try experimental video calls with Muse. Go to Settings → Alerts → Live video. It’s off by default. You can see Muse without sharing video.
+Try experimental video calls with Muse. Go to Settings → Alerts → Live video. It’s off by default. Muse’s media server sees your public IP address. You share audio only. Follow-up speech may be missed.
 
 Portrait video blends into the background. Calls keep more of what you say when the mic delivers audio in bursts.
 

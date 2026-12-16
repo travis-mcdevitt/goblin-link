@@ -1,8 +1,14 @@
 # Experimental Muse Live video
 
-This is a simulator build for #203. The ordinary build has no direct call
-transport. Leave the feature out of release builds until live interoperability,
-handheld performance and owner review of the new network path are complete.
+Stable packages exclude the direct media transport. Development prereleases
+can include experimental video with explicit owner review of the network path
+on the PR and approval in the protected release environment. Leave video out
+of stable builds until live interoperability and handheld performance are verified.
+
+Video is off by default. Enabling it lets the media server selected by Muse
+see your public IP address. It receives microphone audio, never camera video.
+Follow-up speech may be missed. Captions and spoken hang-up are unavailable
+on this path. Use the end-call button to hang up.
 
 The daemon and UI must both be built with `live-video`. The profile switch
 `voice.live_video` defaults to off. The UI requests video only on a Muse call
