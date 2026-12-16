@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-PIN = "3f2dceccc82274a3e6cea6fa3d7b30aac245abf8"
+PIN = "d3a8b322a96c455b92a29b43051449f3c6aee52b"
 OUT = Path(__file__).resolve().parents[1] / "target/ble-sim"
 
 

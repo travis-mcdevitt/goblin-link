@@ -1,11 +1,11 @@
 # Bluetooth Live audio assessment (#205)
 
 **Keep calls on Wi-Fi and BLE for setup.** At SDK
-`3f2dceccc82274a3e6cea6fa3d7b30aac245abf8`, the public Linux implementation
-has [setup](https://github.com/facebookincubator/muse-gadget-sdk/blob/3f2dceccc82274a3e6cea6fa3d7b30aac245abf8/linux/src/musegadget/ble_setup.py) but no Live audio
+`d3a8b322a96c455b92a29b43051449f3c6aee52b`, the public Linux implementation
+has [setup](https://github.com/facebookincubator/muse-gadget-sdk/blob/d3a8b322a96c455b92a29b43051449f3c6aee52b/linux/src/musegadget/ble_setup.py) but no Live audio
 peripheral. Goblin Link's [BlueZ service](../crates/muse-pair/src/ble.rs)
-likewise only implements setup. The [Live protocol](https://github.com/facebookincubator/muse-gadget-sdk/blob/3f2dceccc82274a3e6cea6fa3d7b30aac245abf8/protocols/mgcommands.h#L625-L710)
-and [ESP32 implementation](https://github.com/facebookincubator/muse-gadget-sdk/blob/3f2dceccc82274a3e6cea6fa3d7b30aac245abf8/esp32/components/muse_gadget_ble/README.md#L620)
+likewise only implements setup. The [Live protocol](https://github.com/facebookincubator/muse-gadget-sdk/blob/d3a8b322a96c455b92a29b43051449f3c6aee52b/protocols/mgcommands.h#L625-L710)
+and [ESP32 implementation](https://github.com/facebookincubator/muse-gadget-sdk/blob/d3a8b322a96c455b92a29b43051449f3c6aee52b/esp32/components/muse_gadget_ble/README.md#L620)
 establish feasibility on a different stack. No call control, bridging,
 pairing, advertising or permission change is included here.
 
@@ -13,8 +13,8 @@ pairing, advertising or permission change is included here.
 
 - The phone is the central and GATT client. The signed-in Muse app owns
   the conversation and must have completed its voice setup and microphone
-  permission flow. Neither the [Android](https://github.com/facebookincubator/muse-gadget-sdk/blob/3f2dceccc82274a3e6cea6fa3d7b30aac245abf8/android/musegadgetstest/README.md#L283)
-  nor [iOS](https://github.com/facebookincubator/muse-gadget-sdk/blob/3f2dceccc82274a3e6cea6fa3d7b30aac245abf8/ios/musegadgetstest/README.md#L289) SDK test app implements
+  permission flow. Neither the [Android](https://github.com/facebookincubator/muse-gadget-sdk/blob/d3a8b322a96c455b92a29b43051449f3c6aee52b/android/musegadgetstest/README.md#L283)
+  nor [iOS](https://github.com/facebookincubator/muse-gadget-sdk/blob/d3a8b322a96c455b92a29b43051449f3c6aee52b/ios/musegadgetstest/README.md#L289) SDK test app implements
   Live. I found no public phone version matrix for this Linux use case.
   Confirm app support for this peripheral and codec set before integration.
 - The handheld would need the separate Muse Gadgets GATT peripheral, control
@@ -36,7 +36,7 @@ pairing, advertising or permission change is included here.
 
 ## Audio contract
 
-The [framing rules](https://github.com/facebookincubator/muse-gadget-sdk/blob/3f2dceccc82274a3e6cea6fa3d7b30aac245abf8/protocols/mgcommands.h#L316-L408) distinguish
+The [framing rules](https://github.com/facebookincubator/muse-gadget-sdk/blob/d3a8b322a96c455b92a29b43051449f3c6aee52b/protocols/mgcommands.h#L316-L408) distinguish
 capture from playback. A Live talk hold uses LC3 when available (default
 16 kHz, 32 kbit/s, 10 ms). SBC is the ordinary fallback on builds without
 LC3. The wider protocol also defines signed little-endian PCM16 and optional
@@ -72,6 +72,12 @@ standard profile only. The separate playback build with Opus enabled passed
 20 and 10 ms packets can exceed nominal depth by up to 5 ms in that fixture.
 Two flushes emptied the live queue. After interruption SBC, PCM, LC3 at 16
 and 24 kHz, and Opus matched fresh decoders.
+
+The pinned [playback harness](https://github.com/facebookincubator/muse-gadget-sdk/blob/d3a8b322a96c455b92a29b43051449f3c6aee52b/esp32/tests/mg_play_harness.c#L1023-L1062)
+also checks two pauses between replies while the stream stays open. With
+4 ms left in the speaker queue, the SDK must report silence after
+the 300 ms tail and stay clear until the next reply. Both pauses must count
+as reply boundaries without adding underruns.
 
 This tests upstream code in memory. It exercises no radio, microphone,
 account, proof exchange or actual phone. A Linux implementation would still
