@@ -233,13 +233,12 @@ impl App {
         };
         if notes.offers.is_none() {
             let profiles = self.data.profiles();
-            if !profiles.iter().any(|p| p.active)
-                || profiles
-                    .iter()
-                    .any(|p| p.paired && p.update_key().is_none())
-            {
+            if profiles.iter().filter(|p| p.active).count() != 1 {
                 return false;
             }
+            // A damaged Hermes record is listed so it can be unpaired.
+            // Only snapshot confirmed recipients. Never let one broken
+            // profile hide other offers or admit a later pairing.
             let remaining: Vec<_> = profiles
                 .iter()
                 .filter_map(|p| p.update_key().map(String::from))
@@ -605,6 +604,29 @@ mod tests {
         assert!(app.composer.starts_with("Hi Pip, "));
         let (app, _) = launch(dir.path(), Some(AgentKind::Hermes), "");
         assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn damaged_profile_does_not_hide_another_pairings_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+        let mut mock = MockProvider::new();
+        mock.profiles[1].agent = Some(AgentKind::Hermes);
+        mock.profiles[1].pairing_ref = None;
+        let mut app = App::with_provider(Theme::new(Mode::Light, 1.), Box::new(mock));
+        let mut ui = Ui::new().unwrap();
+        app.prepare_upgrade(dir.path(), true, "Muse\nVideo\n\nHermes\nCommands");
+        app.tick(&mut ui, 100);
+        assert!(matches!(app.overlay, Overlay::Upgrade));
+        assert_eq!(app.upgrade.as_ref().unwrap().body, "Video");
+        tap(&mut app, &mut ui, Button::B);
+        app.data.switch_profile("work").unwrap();
+        app.tick(&mut ui, 200);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(OFFERS)).unwrap().trim(),
+            TAG
+        );
     }
 
     #[test]
