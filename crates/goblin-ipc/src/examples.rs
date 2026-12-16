@@ -167,8 +167,8 @@ pub fn method_examples() -> Vec<Example> {
         ("voice.stop_speaking", empty(), empty()),
         (
             "voice.call_start",
-            json!({"chat": "main"}),
-            json!({"call": "call-1"}),
+            json!({"chat": "main", "video": true}),
+            json!({"call": "c-1"}),
         ),
         ("voice.call_end", empty(), json!({"reason": "user"})),
         ("voice.call_mute", json!({"muted": true}), empty()),
@@ -316,7 +316,7 @@ pub fn event_examples() -> Vec<(&'static str, Value)> {
         ),
         (
             "voice.call",
-            json!({"state": "listening", "reason": "ok", "muted": false, "seconds": 12.0}),
+            json!({"state": "listening", "reason": "ok", "muted": false, "seconds": 12.0, "video": "live"}),
         ),
         (
             "voice.caption",

@@ -231,6 +231,10 @@ fn run_sdl(opts: Options) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let texture_creator = sdl_canvas.texture_creator();
+    #[cfg(feature = "live-video")]
+    let mut video_texture = None;
+    #[cfg(feature = "live-video")]
+    let (mut video_copies, mut video_uploads) = (0u64, 0u64);
     let mut texture = texture_creator
         .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ABGR8888, w, h)
         .map_err(|e| e.to_string())?;
@@ -325,6 +329,11 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                     sprite_bytes as f32 / 1_048_576.0
                 );
                 (st_sprite_frames, st_fresh, st_fell_back) = (0, 0, 0);
+                #[cfg(feature = "live-video")]
+                if video_copies > 0 {
+                    eprintln!("stats: video copies {video_copies} uploads {video_uploads}");
+                    (video_copies, video_uploads) = (0, 0);
+                }
                 st_phase = [0.0; 7];
                 (st_ms_sum, st_ms_max) = (0.0, 0.0);
                 (st_loops, st_events, st_dirty, st_anim) = (0, 0, 0, 0);
@@ -532,7 +541,33 @@ fn run_sdl(opts: Options) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 u2 = Instant::now();
             }
+            #[cfg(feature = "live-video")]
+            let had_picture = video_texture.is_some();
+            #[cfg(feature = "live-video")]
+            if let Some(picture) = app.video_frame() {
+                match show_picture(
+                    &mut sdl_canvas,
+                    &texture_creator,
+                    &mut video_texture,
+                    &picture,
+                    w,
+                    h,
+                ) {
+                    None => app.video_failed(),
+                    Some(uploaded) if stats_on => {
+                        video_copies = video_copies.saturating_add(1);
+                        video_uploads = video_uploads.saturating_add(u64::from(uploaded));
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                video_texture = None;
+            }
             sdl_canvas.present();
+            #[cfg(feature = "live-video")]
+            if stats_on && had_picture && video_texture.is_none() {
+                eprintln!("stats: video cleared");
+            }
             // Textures not placed for a while go first when there are too many.
             if sprite_bytes > SPRITE_BUDGET_BYTES || sprites.len() > SPRITE_BUDGET_COUNT {
                 let mut by_age: Vec<(u64, u64)> =
@@ -969,4 +1004,76 @@ mod platform_input_tests {
             }
         }
     }
+}
+
+#[cfg(feature = "live-video")]
+struct VideoTexture<'a> {
+    texture: sdl2::render::Texture<'a>,
+    // A ring or control can redraw several times during one decoded frame.
+    // Remember its identity without keeping its pixel buffer alive.
+    uploaded: std::sync::Weak<goblin_ui::live_video::Frame>,
+}
+
+/// A successful copy reports whether it needed a new upload.
+#[cfg(feature = "live-video")]
+fn show_picture<'a>(
+    canvas: &mut sdl2::render::WindowCanvas,
+    creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+    slot: &mut Option<VideoTexture<'a>>,
+    frame: &std::sync::Arc<goblin_ui::live_video::Frame>,
+    width: u32,
+    height: u32,
+) -> Option<bool> {
+    use sdl2::pixels::PixelFormatEnum::{IYUV, RGB24};
+    let (w, h) = frame.size();
+    // Keep the native call controls and status pill in the side margins.
+    let scale = (width as f64 * 0.56 / w as f64).min(height as f64 / h as f64);
+    let dw = (w as f64 * scale).round() as u32;
+    let dh = (h as f64 * scale).round() as u32;
+    let dst = sdl2::rect::Rect::new(
+        ((width - dw) / 2) as i32,
+        ((height - dh) / 2) as i32,
+        dw,
+        dh,
+    );
+    let same = slot
+        .as_ref()
+        .map(|t| t.texture.query())
+        .filter(|q| q.width == w as u32 && q.height == h as u32);
+    let rgb = same.as_ref().is_some_and(|q| q.format == RGB24);
+    for format in [IYUV, RGB24] {
+        if rgb && format == IYUV {
+            continue;
+        }
+        if !same.as_ref().is_some_and(|q| q.format == format) {
+            *slot = creator
+                .create_texture_streaming(format, w as u32, h as u32)
+                .ok()
+                .map(|texture| VideoTexture {
+                    texture,
+                    uploaded: std::sync::Weak::new(),
+                });
+        }
+        let Some(cached) = slot else { continue };
+        let fresh = cached.uploaded.as_ptr() != std::sync::Arc::as_ptr(frame);
+        if fresh {
+            let updated = if format == IYUV {
+                let (y, u, v) = frame.planes();
+                cached
+                    .texture
+                    .update_yuv(None, y, w, u, w / 2, v, w / 2)
+                    .is_ok()
+            } else {
+                cached.texture.update(None, &frame.rgb(), w * 3).is_ok()
+            };
+            if !updated {
+                continue;
+            }
+            cached.uploaded = std::sync::Arc::downgrade(frame);
+        }
+        if canvas.copy(&cached.texture, None, dst).is_ok() {
+            return Some(fresh);
+        }
+    }
+    None
 }

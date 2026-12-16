@@ -287,3 +287,25 @@ fn each_profile_keeps_what_it_pinned() {
     assert_eq!(pinned(&second), Value::Null);
     assert_eq!(second.get(None).unwrap()["hermes.show_steps"], false);
 }
+
+#[test]
+fn live_video_is_explicit_and_per_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        SettingsStore::open(&dir.path().join("device"))
+            .unwrap()
+            .with_profile(&dir.path().join(name))
+            .unwrap()
+    };
+    let mut a = open("a");
+    assert_eq!(a.get(None).unwrap()["voice.live_video"], false);
+    assert!(a.set(&map(json!({"voice.live_video":"yes"}))).is_err());
+    a.set(&map(json!({"hermes.pinned":["usage"]}))).unwrap();
+    a.set(&map(json!({"voice.live_video":true}))).unwrap();
+    assert_eq!(open("a").get(None).unwrap()["voice.live_video"], true);
+    assert_eq!(open("b").get(None).unwrap()["voice.live_video"], false);
+    a.set(&map(json!({"voice.live_video":false}))).unwrap();
+    let saved = open("a").get(None).unwrap();
+    assert_eq!(saved["voice.live_video"], false);
+    assert_eq!(saved["hermes.pinned"], json!(["usage"]));
+}

@@ -208,6 +208,8 @@ struct ActiveToast {
 
 /// The application.
 pub struct App {
+    #[cfg(feature = "live-video")]
+    video_on_screen: bool,
     /// The active theme (re-themed live from Settings).
     pub theme: Theme,
     /// The data provider (mock for demos and tests, live IPC on the device).
@@ -463,6 +465,8 @@ impl App {
             phase_ms: [0.0; 4],
             quit: false,
             dirty: true,
+            #[cfg(feature = "live-video")]
+            video_on_screen: false,
             fixed_clock: true,
             clock_text: String::new(),
             now_ms: 0,
@@ -565,6 +569,11 @@ impl App {
     /// How long until something on screen changes by itself, when that is sooner than input
     /// can be waited for: the next step of the working dots. The shell sleeps no longer.
     pub fn wake_in(&self, now_ms: u64) -> Option<u64> {
+        // Poll the decoder without repainting a frame that has not changed.
+        #[cfg(feature = "live-video")]
+        if self.data.video_active() {
+            return Some(16);
+        }
         let step = goblin_ui_kit::widgets::DOT_STEP_MS;
         (self.steps_shown.is_some() && !self.reduce_motion).then(|| step - now_ms % step)
     }
@@ -1244,6 +1253,18 @@ impl App {
             } else if self.active() == Screen::Chat && self.data.active_chat() != MAIN_CHAT {
                 // B in a side chat goes back to the main chat.
                 self.open_chat(MAIN_CHAT);
+            }
+            return;
+        }
+        // Never activate a draft or suggestion hidden beneath a picture.
+        #[cfg(feature = "live-video")]
+        if self.video_on_screen && self.active() == Screen::Chat {
+            if ev.just_pressed(Button::Left) {
+                self.open_panel();
+            }
+            if ev.just_pressed(Button::X) {
+                self.keyboard_open = true;
+                self.kb = KeyboardState::default();
             }
             return;
         }
@@ -2421,6 +2442,11 @@ impl App {
                 let on = !self.data.voice_to_voice();
                 self.data.set_voice_to_voice(on)
             }
+            #[cfg(feature = "live-video")]
+            sid::LIVE_VIDEO => {
+                let on = !self.setting_bool("voice.live_video", false);
+                self.data.set_setting("voice.live_video", on.into())
+            }
             sid::CALL_GREETING => {
                 let on = !self.setting_bool("voice.call_greeting", false);
                 self.data.set_setting("voice.call_greeting", on.into())
@@ -2757,6 +2783,27 @@ impl App {
         }
     }
 
+    #[cfg(feature = "live-video")]
+    pub fn video_failed(&mut self) {
+        self.data.video_failed();
+        self.mark_dirty();
+    }
+    #[cfg(feature = "live-video")]
+    pub fn video_frame(&self) -> Option<std::sync::Arc<crate::live_video::Frame>> {
+        // The call never obscures an approval, keyboard, or other overlay.
+        if self.active() != Screen::Chat
+            || self.data.call().is_none()
+            || !matches!(self.overlay, Overlay::None)
+            || self.keyboard_open
+            || self.waiting_request().is_some()
+            || self.toast.is_some()
+            || self.sysvol_hud_until_ms != 0
+        {
+            return None;
+        }
+        self.data.video_frame()
+    }
+
     /// Draws one frame ([`App::render`]).
     fn draw_frame(&mut self, canvas: &mut Canvas, ui: &mut Ui, now_ms: u64) {
         self.now_ms = now_ms;
@@ -2800,6 +2847,8 @@ impl App {
         let call_caption = self.data.call().map(|c| match (c.muted, c.phase) {
             (_, crate::data::CallPhase::Connecting) => "calling…",
             (true, _) => "on a call · muted",
+            #[cfg(feature = "live-video")]
+            _ if self.data.video_unavailable() => "Video unavailable",
             (_, crate::data::CallPhase::Listening) => "is listening",
             (_, crate::data::CallPhase::Thinking) => "is thinking",
             (_, crate::data::CallPhase::Speaking) => "is speaking",
@@ -2858,6 +2907,14 @@ impl App {
             .as_ref()
             .or_else(|| hermes.then(|| hermes_face(self.theme.mode)).flatten());
         let settings_items = screens::SettingsTab::ALL.map(|t| t.item());
+        #[cfg(feature = "live-video")]
+        let showing_video = self.video_frame().is_some();
+        #[cfg(feature = "live-video")]
+        {
+            self.video_on_screen = showing_video;
+        }
+        #[cfg(not(feature = "live-video"))]
+        let showing_video = false;
         let header = Header {
             back_title: side_title.as_deref(),
             // Only Settings has pages to turn.
@@ -2872,7 +2929,7 @@ impl App {
                 .unwrap_or(0),
             tab_labels: active == Screen::Settings,
             // During a call the avatar grows (shown even if the owner hides it otherwise).
-            avatar_px: if on_chat {
+            avatar_px: if on_chat && !showing_video {
                 let base = self.theme.avatar.diameter() * self.theme.scale;
                 let call = (base.max(44.0 * self.theme.scale) * 1.9).min(bounds.h * 0.3);
                 let g = self.call_avatar.value();
@@ -2927,10 +2984,16 @@ impl App {
         // piece has scrolled to, which is also what lets it be drawn once and moved.
         let scroll = scroll.round();
         let prof1 = std::time::Instant::now();
-        let content_h = self.render_body(&mut p, active, body_area, scroll);
+        // The picture replaces the transcript. Preserve its scroll position
+        // without laying out or focusing invisible message actions on every frame.
+        let content_h = if showing_video {
+            self.content_h_of(key) + body_area.h
+        } else {
+            self.render_body(&mut p, active, body_area, scroll)
+        };
         let prof2 = std::time::Instant::now();
         let max_scroll = (content_h - body_area.h).max(0.0);
-        if on_chat {
+        if on_chat && !showing_video {
             if let Some(before) = self.hold_view.take() {
                 let grown = max_scroll - before;
                 if grown > 0.5 {
@@ -3021,7 +3084,7 @@ impl App {
                 .collect::<Vec<_>>(),
             hintbar.w.to_bits(),
         ));
-        if self.hint_bar_shown() {
+        if self.hint_bar_shown() && !showing_video {
             p.sprite(hints_key, hintbar, false, |p, r| {
                 p.hint_bar(r, &hints);
                 0.0
@@ -3034,17 +3097,19 @@ impl App {
 
         // Keep focus above its content but below transient notifications. The viewer
         // covers the screen and has nothing to focus.
-        if matches!(
-            self.overlay,
-            Overlay::Viewer { .. }
-                | Overlay::Profile { .. }
-                | Overlay::Pairing
-                | Overlay::Provider { .. }
-                | Overlay::Commands
-                | Overlay::Welcome
-                | Overlay::Controls
-                | Overlay::Build { .. }
-        ) {
+        if showing_video
+            || matches!(
+                self.overlay,
+                Overlay::Viewer { .. }
+                    | Overlay::Profile { .. }
+                    | Overlay::Pairing
+                    | Overlay::Provider { .. }
+                    | Overlay::Commands
+                    | Overlay::Welcome
+                    | Overlay::Controls
+                    | Overlay::Build { .. }
+            )
+        {
             p.ui.ring.target = None;
         }
         let ring_moving = p.draw_focus_ring();
@@ -3156,6 +3221,11 @@ impl App {
                     },
                     chat_theme: self.theme.chat_theme.label,
                     avatar: self.theme.avatar.label(),
+                    #[cfg(feature = "live-video")]
+                    live_video: self
+                        .data
+                        .setting("voice.live_video")
+                        .and_then(|v| v.as_bool()),
                     call_greeting: self.setting_bool("voice.call_greeting", false),
                     hermes: self.data.agent_kind() == Some(crate::data::AgentKind::Hermes),
                     show_steps: (self.data.agent_kind() == Some(crate::data::AgentKind::Hermes))
@@ -4765,6 +4835,25 @@ mod note_input_tests {
             ui,
         );
         app.render(canvas, ui, 1000);
+    }
+
+    #[test]
+    #[cfg(feature = "live-video")]
+    fn hidden_draft_cannot_be_sent_from_video() {
+        let (mut app, _, mut ui) = app();
+        app.video_on_screen = true;
+        app.composer = "draft".into();
+        for button in [Button::A, Button::Start] {
+            app.handle(
+                InputEvent {
+                    button,
+                    phase: Phase::Press,
+                },
+                &mut ui,
+            );
+            assert_eq!(app.composer, "draft");
+            assert!(!app.keyboard_open);
+        }
     }
 
     #[test]

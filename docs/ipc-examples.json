@@ -299,10 +299,11 @@
     },
     "voice.call_start": {
       "params": {
-        "chat": "main"
+        "chat": "main",
+        "video": true
       },
       "result": {
-        "call": "call-1"
+        "call": "c-1"
       }
     },
     "voice.call_end": {
@@ -770,7 +771,8 @@
         "state": "listening",
         "reason": "ok",
         "muted": false,
-        "seconds": 12.0
+        "seconds": 12.0,
+        "video": "live"
       }
     },
     "voice.caption": {

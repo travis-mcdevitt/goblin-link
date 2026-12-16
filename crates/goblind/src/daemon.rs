@@ -110,6 +110,11 @@ pub struct DaemonState {
     device: RwLock<DeviceDescription>,
     link: RwLock<LinkStatus>,
     agent: RwLock<Option<Link>>,
+    /// Set by the daemon, never supplied by a client.
+    #[cfg(feature = "live-video")]
+    pub video_runtime: std::sync::OnceLock<std::path::PathBuf>,
+    #[cfg(feature = "live-video")]
+    direct_call: std::sync::atomic::AtomicBool,
     main_unread: AtomicU64,
     /// Connection ids of the open Muse apps (UI clients). Empty means Muse is in the
     /// background.
@@ -1255,6 +1260,10 @@ pub fn build_state(
         device: RwLock::new(device),
         link: RwLock::new(LinkStatus::default()),
         agent: RwLock::new(None),
+        #[cfg(feature = "live-video")]
+        video_runtime: std::sync::OnceLock::new(),
+        #[cfg(feature = "live-video")]
+        direct_call: std::sync::atomic::AtomicBool::new(false),
         main_unread: AtomicU64::new(0),
         ui_clients: Mutex::new(std::collections::HashSet::new()),
         background_reply: std::sync::atomic::AtomicBool::new(false),
@@ -2411,6 +2420,24 @@ impl DaemonState {
     /// Whether the shutdown under way is a restart.
     pub fn restart_requested(&self) -> bool {
         self.restart_flag.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Allow an admitted call to run end-call before the runtime goes away.
+    #[cfg(feature = "live-video")]
+    pub async fn finish_direct_call(&self) {
+        if !self.direct_call.load(Ordering::Acquire) {
+            return;
+        }
+        let tx = self.call.lock().unwrap().as_ref().map(|(_, tx)| tx.clone());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            if let Some(tx) = tx {
+                let _ = tx.send(crate::call::CallCmd::End).await;
+            }
+            while self.direct_call.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     }
 
     /// Requests shutdown.
@@ -3612,10 +3639,21 @@ pub fn check_suggestions(replies: &[String]) -> Result<Vec<String>, String> {
 
 /// Publishes a call's state as `voice.call` events.
 struct CallEvents {
+    #[cfg(feature = "live-video")]
+    path: Option<std::path::PathBuf>,
+    video: Mutex<Option<VideoState>>,
     bus: Arc<EventBus>,
 }
 
 impl crate::call::CallObserver for CallEvents {
+    #[cfg(feature = "live-video")]
+    fn video_path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+    #[cfg(feature = "live-video")]
+    fn video(&self, state: VideoState) {
+        *self.video.lock().unwrap() = Some(state);
+    }
     fn caption(&self, assistant: bool, text: &str, done: bool) {
         let _ = self.bus.publish(&Event::VoiceCaption(VoiceCaptionEvent {
             role: if assistant {
@@ -3637,6 +3675,7 @@ impl crate::call::CallObserver for CallEvents {
             Phase::Speaking => CallState::Speaking,
         };
         let _ = self.bus.publish(&Event::VoiceCall(VoiceCallEvent {
+            video: *self.video.lock().unwrap(),
             state,
             reason: None,
             muted,
@@ -4566,7 +4605,32 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             *slot = Some((id.clone(), tx));
             drop(slot);
+            #[cfg(feature = "live-video")]
+            let path = if p.video == Some(true)
+                && matches!(link, Link::Muse(_))
+                && state.link_status().state == LinkState::Online
+                && !state.switch_pending()
+                && state
+                    .settings
+                    .lock()
+                    .unwrap()
+                    .get(None)
+                    .ok()
+                    .is_some_and(|m| m.get("voice.live_video") == Some(&Value::Bool(true)))
+            {
+                state
+                    .video_runtime
+                    .get()
+                    .and_then(|dir| goblin_ipc::paths::video_path(dir, &id))
+            } else {
+                None
+            };
+            #[cfg(feature = "live-video")]
+            state.direct_call.store(path.is_some(), Ordering::Release);
             let observer: Arc<dyn crate::call::CallObserver> = Arc::new(CallEvents {
+                #[cfg(feature = "live-video")]
+                path,
+                video: Mutex::new(None),
                 bus: state.bus.clone(),
             });
             let st = state.clone();
@@ -4584,6 +4648,28 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
                         &greeting,
                     )
                     .await;
+                let finish = |reason: &str| {
+                    log::info!("call {call_id} ended: {reason}");
+                    let mut slot = st.call.lock().unwrap();
+                    slot.take();
+                    let _ = st.bus.publish(&Event::VoiceCall(VoiceCallEvent {
+                        video: None,
+                        state: CallState::Ended,
+                        reason: Some(reason.to_owned()),
+                        muted: false,
+                        seconds: 0.0,
+                    }));
+                };
+                // History is a separate network request. It must not hold open a direct call.
+                #[cfg(feature = "live-video")]
+                let direct = st.direct_call.swap(false, Ordering::AcqRel);
+                #[cfg(not(feature = "live-video"))]
+                let direct = false;
+                if direct {
+                    finish(match &call {
+                        Ok(r) | Err(r) => r,
+                    });
+                }
                 let reason = match call {
                     Ok(r) => {
                         // What was said during the call is in Muse's history: bring it into
@@ -4612,14 +4698,9 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
                     }
                     Err(why) => why,
                 };
-                log::info!("call {call_id} ended: {reason}");
-                st.call.lock().unwrap().take();
-                let _ = st.bus.publish(&Event::VoiceCall(VoiceCallEvent {
-                    state: CallState::Ended,
-                    reason: Some(reason),
-                    muted: false,
-                    seconds: 0.0,
-                }));
+                if !direct {
+                    finish(&reason);
+                }
             });
             reply(&VoiceCallStartResult { call: id })
         }

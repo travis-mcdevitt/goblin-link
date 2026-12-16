@@ -124,7 +124,7 @@ The UI offers "Send again" explicitly.
 | `voice.ptt_stop` | `{note, cancel?: false}` | note: `{turn}` · dictate: `{text}` · cancel: `{}` |
 | `voice.speak` | `{message_id}` | `{}` — stream and play the reply's TTS |
 | `voice.stop_speaking` | — | `{}` |
-| `voice.call_start` | `{chat?}` | `{call: id}` |
+| `voice.call_start` | `{chat?, video?: bool}` | `{call: id}` |
 | `voice.call_end` | — | `{reason}` |
 | `voice.call_mute` | `{muted}` | `{}` |
 | `voice.barge_in` | — | `{}` |
@@ -132,8 +132,19 @@ The UI offers "Send again" explicitly.
 Events: `voice.level {source: "mic"|"playback", rms: 0..1}` (≤ 15 Hz, only while a client is
 subscribed to `voice`), `voice.note {note, state: "recording"|"sending"|"sent"|"failed", seconds}`,
 `voice.speaking {message_id?, state: "start"|"stop"}`,
-`voice.call {state: "connecting"|"ready"|"listening"|"thinking"|"speaking"|"ended", reason?, muted, seconds}`,
+`voice.call {state: "connecting"|"ready"|"listening"|"thinking"|"speaking"|"ended", reason?, muted, seconds, video?}`,
 `voice.caption {role, text, final}` when the server provides transcripts.
+
+Video is absent for ordinary calls. The experimental build requires both
+`voice.live_video` on the current profile and `video: true` on this request.
+The event can report `starting`, `live` or `unavailable`. A local client first
+checks its decoder, then connects to `.video-<call>.sock` (using the returned `c-<digits>` call ID) in the daemon runtime directory
+and writes ASCII R. Each incoming picture is a big-endian u32 length and one
+Annex B H.264 access unit (at most 256 KiB). The client writes L on the first decoded
+picture after a keyframe, including after a relay overflow without a decoder
+restart. It writes K to request a keyframe and closes the stream to stop video. This socket carries
+no audio, microphone data or call commands. Losing the picture leaves the
+audio call running. Direct media has no captions or server-side interruption.
 
 ### Notifications
 
@@ -200,13 +211,16 @@ speaks first on a call; default off), `voice.speak_replies` (`voice_only|never`;
 `never`: voice notes are speech-to-text, `voice_only` = voice-to-voice), `leds.mode`
 (`off|presence|presence_dim`), `leds.never_touch`, `haptics.enabled`.
 
-Two keys are kept by each profile, in `<profile>/settings.json`, and are read and set with the
-others: `hermes.show_steps` (default on: what a Hermes is doing is shown in the chat while it
-works) and `hermes.pinned` (the commands and skills pinned in the command sheet: an array of at
-most 300 names without their slash, each once, in the order shown; `null`, the default, until
-the owner changes it, and the app then shows its own few). A pinned name that Hermes does not
-offer is kept and not shown. After a `profile.rename` of the profile being served, or a `profile.switch`, and until
-the daemon starts again, a `settings.set` that names either is refused (`busy`, "profile switch in
+Each profile stores three keys in `<profile>/settings.json`. The app reads and sets them with the other settings.
+
+- `voice.live_video` defaults to off. A Muse call also needs an explicit request for video.
+- `hermes.show_steps` defaults to on and shows what Hermes is doing in the chat.
+- `hermes.pinned` lists up to 300 unique command or skill names without their slash in display order.
+  The default `null` uses the app's suggested pins. An empty list means the owner removed them all.
+  A pinned name that Hermes does not offer stays saved and hidden.
+
+After a `profile.rename` of the active profile or a `profile.switch`, the daemon refuses a
+`settings.set` naming any of these keys until it restarts (`busy`, "profile switch in
 progress").
 
 The legacy `voice.speak_replies` value `always` is accepted as an alias for `voice_only`

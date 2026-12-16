@@ -28,6 +28,15 @@ pub fn socket_path(runtime_dir: &Path, profile: &str) -> Result<PathBuf, Invalid
     Ok(runtime_dir.join(format!("{profile}.sock")))
 }
 
+/// A call's stream is separate from the profile socket (even for a profile named video).
+pub fn video_path(runtime_dir: &Path, call: &str) -> Option<PathBuf> {
+    let id = call.strip_prefix("c-")?;
+    if id.is_empty() || id.len() > 20 || !id.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(runtime_dir.join(format!(".video-{call}.sock")))
+}
+
 /// `<runtime_dir>/active`, the symlink to the active profile's socket.
 pub fn active_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("active")
@@ -81,6 +90,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn video_sockets_are_scoped_to_one_call_and_never_a_profile() {
+        let dir = Path::new("/tmp");
+        let first = video_path(dir, "c-1").unwrap();
+        assert_ne!(first, socket_path(dir, "video").unwrap());
+        assert_ne!(first, video_path(dir, "c-2").unwrap());
+        for bad in ["", "c-", "c-1/a", "c-12.3", "c-012345678901234567890"] {
+            assert!(video_path(dir, bad).is_none());
+        }
+    }
     #[test]
     fn active_link_is_replaced_atomically() {
         let t = tempfile::tempdir().unwrap();

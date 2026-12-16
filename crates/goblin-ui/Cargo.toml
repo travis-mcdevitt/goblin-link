@@ -10,7 +10,11 @@ rust-version.workspace = true
 name = "goblin-ui"
 path = "src/main.rs"
 
+[features]
+live-video = ["dep:tokio"]
+
 [dependencies]
+tokio = { version = "1", optional = true, features = ["process", "io-util", "net", "rt", "macros", "time", "sync"] }
 crc32fast = "1"
 goblin-ui-kit = { path = "../goblin-ui-kit" }
 goblin-ipc = { path = "../goblin-ipc", features = ["blocking"] }

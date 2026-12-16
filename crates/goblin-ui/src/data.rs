@@ -499,6 +499,21 @@ pub trait DataProvider {
     fn call(&self) -> Option<CallView> {
         None
     }
+
+    #[cfg(feature = "live-video")]
+    fn video_frame(&self) -> Option<std::sync::Arc<crate::live_video::Frame>> {
+        None
+    }
+    #[cfg(feature = "live-video")]
+    fn video_unavailable(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "live-video")]
+    fn video_active(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "live-video")]
+    fn video_failed(&mut self) {}
     /// Why the last call ended (taken once).
     fn take_call_end(&mut self) -> Option<String> {
         None

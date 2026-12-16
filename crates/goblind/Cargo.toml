@@ -11,6 +11,7 @@ name = "goblind"
 path = "src/main.rs"
 
 [dependencies]
+muse-rtc = { path = "../muse-rtc", optional = true }
 muse-link = { path = "../muse-link" }
 hermes-link = { path = "../hermes-link" }
 goblin-ipc = { path = "../goblin-ipc", features = ["server"] }
@@ -32,6 +33,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [features]
 default = []
+live-video = ["dep:muse-rtc"]
 # For this crate's own tests, which run without a network: lets one say where the pairing
 # page listens. Never part of a build that is installed.
 testsupport = []
@@ -42,4 +44,4 @@ muse-link = { path = "../muse-link", features = ["testsupport"] }
 hermes-link = { path = "../hermes-link", features = ["testsupport"] }
 goblin-ipc = { path = "../goblin-ipc", features = ["server", "client", "blocking"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "net", "sync", "time", "io-util", "signal"] }

@@ -23,6 +23,12 @@ for a in "$@"; do
 done
 [ -n "$cargo_args" ] || cargo_args=" --workspace"
 
+# Only the explicit ten-minute video soak runs beyond the normal five minutes.
+limit=300
+if [ "$bin_args" = " --ignored --exact live_video::tests::decoder_soak --nocapture" ]; then
+    limit=660
+fi
+
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 list="$scratch/tests.txt"
@@ -46,6 +52,6 @@ fail=0
 while read -r dir bin; do
     echo "== $(basename "$bin")"
     cd "$dir"
-    timeout 300 "$bin" '"$bin_args"' || { echo "FAILED: $bin"; fail=1; }
+    timeout '"$limit"' "$bin" '"$bin_args"' || { echo "FAILED: $bin"; fail=1; }
 done < /tests.txt
 exit $fail'

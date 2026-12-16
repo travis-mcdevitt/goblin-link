@@ -25,6 +25,8 @@ use crate::daemon::{now_millis, HistoryMessage, HistoryPage, Payload};
 #[derive(Clone)]
 pub(crate) struct Link {
     session: LinkSession,
+    #[cfg(feature = "live-video")]
+    binding: Option<crate::call::rtc::Binding>,
     /// What the session was opened with (its secret token, memory only), so a call can open
     /// a voice session of its own to the same VM.
     config: SessionConfig,
@@ -76,10 +78,17 @@ pub(crate) struct Turn {
 }
 
 impl Link {
-    pub(crate) fn new(session: LinkSession, config: SessionConfig, started: Instant) -> Self {
+    pub(crate) fn new(
+        session: LinkSession,
+        config: SessionConfig,
+        started: Instant,
+        #[cfg(feature = "live-video")] binding: Option<crate::call::rtc::Binding>,
+    ) -> Self {
         Self {
             session,
             config,
+            #[cfg(feature = "live-video")]
+            binding,
             started,
         }
     }
@@ -153,9 +162,41 @@ impl Link {
             version: device.version,
             commands: json!({}),
         };
-        let session = LinkSession::connect(config, Arc::new(RefuseCommands))
-            .await
-            .map_err(|e| format!("No voice connection ({e})"))?;
+        let connect = LinkSession::connect(config, Arc::new(RefuseCommands));
+        #[cfg(not(feature = "live-video"))]
+        let session = connect.await;
+        #[cfg(feature = "live-video")]
+        let mut cmds = cmds;
+        #[cfg(feature = "live-video")]
+        let (session, muted) = if observer.video_path().is_some() {
+            let Some(result) = crate::call::rtc::dial(connect, &mut cmds).await else {
+                return Ok("local_end".into());
+            };
+            result
+        } else {
+            (connect.await, false)
+        };
+        let session = session.map_err(|e| format!("No voice connection ({e})"))?;
+        #[cfg(feature = "live-video")]
+        if observer.video_path().is_some() {
+            let valid = || {
+                !self.session.is_closed()
+                    && !session.is_closed()
+                    && self.binding.as_ref().is_some_and(|b| b.current())
+            };
+            let request = crate::call::rtc::Request {
+                session: &session,
+                device: &device_id,
+                thread: thread.as_deref(),
+                platform: &platform,
+                observer: observer.as_ref(),
+                valid: &valid,
+            };
+            if let Some(reason) = request.run(&mut cmds, muted).await {
+                session.request_stop();
+                return Ok(reason);
+            }
+        }
         let reason = crate::call::run(
             session.clone(),
             platform,

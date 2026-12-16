@@ -80,7 +80,7 @@ enum Pending {
     /// `chat.stop`.
     Stop,
     /// `voice.call_start`.
-    CallStart,
+    CallStart(bool),
     /// A send; carries the index of the optimistic local turn.
     Send(String),
 }
@@ -221,6 +221,8 @@ pub struct LiveProvider {
     older_added: usize,
     /// The call in progress (from `voice.call` events), and why the last one ended.
     call: Option<crate::data::CallView>,
+    #[cfg(feature = "live-video")]
+    video: Option<crate::live_video::Receiver>,
     call_end: Option<String>,
     connect_error: Option<String>,
     dirty: bool,
@@ -292,6 +294,8 @@ impl LiveProvider {
             older_loading: false,
             older_added: 0,
             call: None,
+            #[cfg(feature = "live-video")]
+            video: None,
             call_end: None,
             connect_error: None,
             dirty: true,
@@ -361,6 +365,10 @@ impl LiveProvider {
     }
 
     fn drop_client(&mut self, why: &str) {
+        #[cfg(feature = "live-video")]
+        {
+            self.video = None;
+        }
         self.client = None;
         // Whether a note on its way arrived will not be heard now: stop waiting for it.
         self.discarded_note = None;
@@ -764,9 +772,22 @@ impl LiveProvider {
                     }
                 }
             }
-            Pending::CallStart => {
+            Pending::CallStart(_video) => {
+                #[cfg(feature = "live-video")]
+                if ok && _video && self.call.is_some() {
+                    self.video = value
+                        .get("call")
+                        .and_then(|id| {
+                            goblin_ipc::paths::video_path(self.socket.parent()?, id.as_str()?)
+                        })
+                        .and_then(crate::live_video::Receiver::start);
+                }
                 if !ok {
                     self.call = None;
+                    #[cfg(feature = "live-video")]
+                    {
+                        self.video = None;
+                    }
                     self.call_end = Some(if err_text.is_empty() {
                         "could not start".into()
                     } else {
@@ -816,6 +837,13 @@ impl LiveProvider {
     /// conversation, side chats, inbox, command log and what Muse was doing. Each profile is
     /// another account; none of one may stay on screen under another's name.
     fn forget_profile(&mut self) {
+        // A failed save restores settings_kept, even during a profile switch.
+        self.settings.remove("voice.live_video");
+        self.settings_kept.remove("voice.live_video");
+        #[cfg(feature = "live-video")]
+        {
+            self.video = None;
+        }
         self.rows.clear();
         self.builds.clear();
         self.requests.clear();
@@ -970,6 +998,10 @@ impl LiveProvider {
                 self.mic_level = None;
             }
             Event::VoiceCall(c) => {
+                #[cfg(feature = "live-video")]
+                if let Some(receiver) = self.video.as_mut() {
+                    receiver.observe(c.video);
+                }
                 use crate::data::{CallPhase, CallView};
                 use goblin_ipc::types::CallState;
                 let phase = match c.state {
@@ -987,6 +1019,10 @@ impl LiveProvider {
                         })
                     }
                     None => {
+                        #[cfg(feature = "live-video")]
+                        {
+                            self.video = None;
+                        }
                         if self.call.take().is_some() {
                             self.call_end = Some(c.reason.unwrap_or_else(|| "ended".into()));
                         }
@@ -1366,12 +1402,35 @@ impl DataProvider for LiveProvider {
         self.call_end.take()
     }
 
+    #[cfg(feature = "live-video")]
+    fn video_frame(&self) -> Option<std::sync::Arc<crate::live_video::Frame>> {
+        self.video.as_ref()?.frame()
+    }
+    #[cfg(feature = "live-video")]
+    fn video_active(&self) -> bool {
+        self.video.is_some()
+    }
+    #[cfg(feature = "live-video")]
+    fn video_failed(&mut self) {
+        self.video = None;
+    }
+    #[cfg(feature = "live-video")]
+    fn video_unavailable(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.unavailable())
+    }
     fn call_start(&mut self) -> Result<(), String> {
         self.online()?;
+        #[cfg(feature = "live-video")]
+        let video = (self.agent_kind() == Some(crate::data::AgentKind::Muse)
+            && self.setting("voice.live_video") == Some(serde_json::Value::Bool(true)))
+        .then_some(true);
+        #[cfg(not(feature = "live-video"))]
+        let video = None;
         let params = goblin_ipc::types::VoiceCallStartParams {
+            video,
             chat: Some(self.active.clone()),
         };
-        self.request(params, Pending::CallStart)?;
+        self.request(params, Pending::CallStart(video == Some(true)))?;
         self.call = Some(crate::data::CallView {
             phase: crate::data::CallPhase::Connecting,
             muted: false,
@@ -1381,6 +1440,10 @@ impl DataProvider for LiveProvider {
     }
 
     fn call_end(&mut self) {
+        #[cfg(feature = "live-video")]
+        {
+            self.video = None;
+        }
         self.send(goblin_ipc::types::VoiceCallEndParams {}, Pending::Ack);
     }
 
@@ -1753,6 +1816,10 @@ impl DataProvider for LiveProvider {
     }
 
     fn pump(&mut self, now_ms: u64) -> bool {
+        #[cfg(feature = "live-video")]
+        if let Some(v) = self.video.as_mut() {
+            self.dirty |= v.changed();
+        }
         if self.client.is_none() && now_ms >= self.next_connect_ms {
             self.try_connect(now_ms);
             self.next_health_ms = now_ms + HEALTH_MS;
@@ -2386,6 +2453,7 @@ mod tests {
         }));
         assert_eq!(ids(&p), ["m1", "m2", "m25", "m3", "m4", "caption:a:0"]);
         p.on_event(Event::VoiceCall(goblin_ipc::types::VoiceCallEvent {
+            video: None,
             state: goblin_ipc::types::CallState::Ended,
             reason: None,
             muted: false,
@@ -2523,6 +2591,27 @@ mod tests {
             assert_eq!(p.setting(crate::data::PINNED), None);
             p.restore_settings();
             assert_eq!(p.setting(crate::data::PINNED), None);
+        }
+    }
+
+    #[test]
+    fn refused_or_lost_save_cannot_restore_another_profiles_video_opt_in() {
+        for disconnected in [false, true] {
+            let mut p = LiveProvider::new("/nonexistent");
+            let mut saved = serde_json::Map::new();
+            saved.insert("voice.live_video".into(), serde_json::json!(true));
+            p.keep_settings(&saved);
+            p.pending.insert(2, Pending::SettingSaved);
+            p.switching_profile = true;
+            p.forget_profile();
+            if disconnected {
+                p.drop_client("disconnected");
+            } else {
+                let busy = goblin_ipc::IpcError::new(goblin_ipc::ErrorCode::Busy, "switching");
+                p.on_response(Response::failure(2, busy));
+            }
+            assert!(p.take_setting_error().is_some());
+            assert_eq!(p.setting("voice.live_video"), None);
         }
     }
 

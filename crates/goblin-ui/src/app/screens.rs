@@ -27,6 +27,8 @@ pub struct SettingsSnapshot {
     pub voice_to_voice: bool,
     /// Muse speaks first on a call.
     pub call_greeting: bool,
+    #[cfg(feature = "live-video")]
+    pub live_video: Option<bool>,
     /// The profile in use is paired with a Hermes Agent, which has no calls.
     pub hermes: bool,
     /// Its steps are shown in the chat while it works (`None`: not a Hermes, no row).
@@ -63,6 +65,8 @@ pub mod setting_id {
     pub const VOICE_TO_VOICE: u64 = 18;
     /// Muse greets on calls.
     pub const CALL_GREETING: u64 = 24;
+    #[cfg(feature = "live-video")]
+    pub const LIVE_VIDEO: u64 = 27;
     /// Lights for background replies.
     pub const LIGHTS: u64 = 25;
     /// Vibrate on replies.
@@ -1033,6 +1037,8 @@ impl SettingsTab {
             id::VIBRATE,
             id::VOICE_TO_VOICE,
             id::CALL_GREETING,
+            #[cfg(feature = "live-video")]
+            id::LIVE_VIDEO,
         ]
         .contains(&row)
         {
@@ -1120,6 +1126,10 @@ pub fn settings(
                     id::CALL_GREETING,
                     SettingRow::toggle("Greet on calls", snap.call_greeting),
                 ));
+                #[cfg(feature = "live-video")]
+                if let Some(on) = snap.live_video {
+                    rows.push((id::LIVE_VIDEO, SettingRow::toggle("Live video", on)));
+                }
             }
             rows
         }
