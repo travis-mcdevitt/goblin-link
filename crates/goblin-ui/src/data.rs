@@ -339,6 +339,18 @@ pub trait DataProvider {
     fn agent_name(&self) -> &str;
     /// The transcript of the open chat (the main chat unless a side chat is open).
     fn main_chat(&self) -> &[Turn];
+    /// A confirmed recipient and connection for actions on the transcript.
+    fn message_owner(&self) -> Option<(&str, AgentKind, u64)> {
+        None
+    }
+    /// Stable across history pages. Simulated transcripts can use their index.
+    fn message_id(&self, _index: usize) -> Option<&str> {
+        None
+    }
+    /// Whether a row is the owner's plain text, eligible for explicit resend.
+    fn resendable(&self, _index: usize) -> bool {
+        false
+    }
     /// The id of the open chat ([`MAIN_CHAT`] or a side chat id).
     fn active_chat(&self) -> &str {
         MAIN_CHAT
@@ -905,6 +917,15 @@ impl DataProvider for MockProvider {
     }
     fn main_chat(&self) -> &[Turn] {
         &self.chat
+    }
+    fn message_owner(&self) -> Option<(&str, AgentKind, u64)> {
+        let p = self.profiles.iter().find(|p| p.active && p.paired)?;
+        Some((&p.name, p.agent?, 0))
+    }
+    fn resendable(&self, index: usize) -> bool {
+        self.chat
+            .get(index)
+            .is_some_and(|t| t.from_user && t.media.is_empty())
     }
     fn side_chats(&self) -> &[SideChat] {
         &self.sides

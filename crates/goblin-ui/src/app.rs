@@ -16,6 +16,7 @@ use goblin_ui_kit::{
 use crate::data::{ConsentKind, DataProvider, MockProvider, MAIN_CHAT};
 
 mod commands;
+mod messages;
 mod screens;
 mod upgrade;
 
@@ -55,6 +56,8 @@ enum Overlay {
     Viewer {
         index: usize,
     },
+    /// Actions for the focused chat bubble.
+    Messages,
     /// The navigation panel: slides in from the left, as in the Muse app.
     Panel {
         focus: usize,
@@ -224,6 +227,7 @@ pub struct App {
     content_h: Vec<(u64, f32)>,
     /// Composer text.
     composer: String,
+    messages: messages::Browser,
     /// Whether the on-screen keyboard is open.
     keyboard_open: bool,
     /// Renaming a side chat: its id, and the message draft set aside while the keyboard
@@ -399,6 +403,7 @@ impl App {
             scroll: Vec::new(),
             content_h: Vec::new(),
             composer: String::new(),
+            messages: messages::Browser::default(),
             keyboard_open: false,
             renaming: None,
             kb: KeyboardState::default(),
@@ -728,6 +733,8 @@ impl App {
     /// Opens a chat (main or side), pinned to its newest message.
     fn open_chat(&mut self, id: &str) {
         self.data.open_chat(id);
+        self.close_messages();
+        self.check_messages();
         self.show_chat();
     }
 
@@ -788,7 +795,7 @@ impl App {
                 if let Some((_, from)) = self.appear.as_mut() {
                     *from += older;
                 }
-            } else if !self.chat_scrolled_back() {
+            } else if self.messages.focused().is_none() && !self.chat_scrolled_back() {
                 // Keep the chat at its newest message while replies arrive, unless the
                 // owner is reading further back.
                 self.autoscroll_bottom(Screen::Chat.key());
@@ -796,6 +803,7 @@ impl App {
             changed = true;
         }
         changed |= self.discard_stale_upgrade_draft();
+        changed |= self.check_messages();
         if std::mem::take(&mut self.want_older) && self.data.load_older() {
             changed = true;
         }
@@ -1127,6 +1135,21 @@ impl App {
             }
         }
 
+        // Consume a second press even when the menu has already gone away.
+        if self.messages.guarded(ev, self.now_ms) {
+            return;
+        }
+        if matches!(self.overlay, Overlay::None) && self.handle_history(ev) {
+            return;
+        }
+        // Voice buttons still belong to the chat while the menu is open.
+        if matches!(self.overlay, Overlay::Messages)
+            && matches!(ev.button, Button::R1 | Button::F1 | Button::F2)
+            && ev.just_pressed(ev.button)
+        {
+            self.close_messages();
+        }
+
         // Overlays consume input first.
         if !matches!(self.overlay, Overlay::None) {
             self.handle_overlay(ev, ui);
@@ -1276,6 +1299,10 @@ impl App {
             }
             return;
         }
+        if ev.just_pressed(Button::L1) && self.active() == Screen::Chat {
+            self.move_message(true, false);
+            return;
+        }
         // Settings has pages of its own on the same keys.
         if self.active() == Screen::Settings {
             let all = screens::SettingsTab::ALL;
@@ -1334,6 +1361,9 @@ impl App {
                 } else {
                     ui.focus.move_focus(dir)
                 };
+                if !moved && dir == Button::Up && self.move_message(true, false) {
+                    return;
+                }
                 // Left with nothing further left: the chats.
                 if !moved && dir == Button::Left && self.active() == Screen::Chat {
                     self.open_panel();
@@ -1348,7 +1378,9 @@ impl App {
         }
         // Page up/down.
         if ev.pressed(Button::L2) {
-            self.page(ui, -1);
+            if !self.move_message(true, true) {
+                self.page(ui, -1);
+            }
             return;
         }
         if ev.pressed(Button::R2) {
@@ -1684,6 +1716,7 @@ impl App {
                     }
                 }
             }
+            Overlay::Messages => self.handle_messages(ev, ui),
             Overlay::Upgrade => self.handle_upgrade(ev),
             Overlay::Welcome => {
                 if ev.just_pressed(Button::B) {
@@ -1993,6 +2026,7 @@ impl App {
         }
         type_key(&mut self.kb, &mut self.composer, ev);
         if self.renaming.is_none() && self.composer.is_empty() {
+            self.messages.clear_draft();
             self.upgrade_draft = None;
         }
     }
@@ -2136,6 +2170,9 @@ impl App {
     }
 
     fn send_composer(&mut self, ui: &mut Ui) {
+        if !self.can_send_message_draft() {
+            return;
+        }
         if self.discard_stale_upgrade_draft() || self.composer.trim().is_empty() {
             return;
         }
@@ -2145,12 +2182,14 @@ impl App {
             return;
         }
         let text = std::mem::take(&mut self.composer);
-        let result = if let Some((key, epoch)) = &self.upgrade_draft {
-            self.data.send_update(&text, key, *epoch)
+        let sent = if let Some((key, epoch)) = &self.upgrade_draft {
+            let result = self.data.send_update(&text, key, *epoch);
+            self.finish_send(result, ui)
         } else {
-            self.data.send_user(&text, self.card_seen.as_deref())
+            self.send_text(&text, ui)
         };
-        if self.finish_send(result, ui) {
+        if sent {
+            self.messages.clear_draft();
             self.upgrade_draft = None;
         } else {
             self.composer = text; // keep what the user typed so they can retry
@@ -2159,7 +2198,11 @@ impl App {
 
     /// Sends `text` to the main chat; returns false (after a toast) when it could not be sent.
     fn send_text(&mut self, text: &str, ui: &mut Ui) -> bool {
-        let result = self.data.send_user(text, self.card_seen.as_deref());
+        let request = self
+            .card_seen
+            .as_deref()
+            .filter(|_| !self.messages.has_draft());
+        let result = self.data.send_user(text, request);
         self.finish_send(result, ui)
     }
 
@@ -2332,6 +2375,7 @@ impl App {
                 self.keyboard_open = false;
                 self.composer.clear();
                 self.upgrade_draft = None;
+                self.messages.clear_draft();
                 self.data.switch_profile(&name).map(|()| {
                     self.show_toast(ToastKind::Info, "Switching profile", &name);
                     self.open_chat(MAIN_CHAT);
@@ -3144,6 +3188,7 @@ impl App {
         // Keep focus above its content but below transient notifications. The viewer
         // covers the screen and has nothing to focus.
         if showing_video
+            || self.messages.focused().is_some()
             || matches!(
                 self.overlay,
                 Overlay::Viewer { .. }
@@ -3183,7 +3228,9 @@ impl App {
         }
 
         // Finish focus + scroll into view.
-        self.finish_focus_scrolled(ui, key, body_area, max_scroll);
+        if self.messages.focused().is_none() {
+            self.finish_focus_scrolled(ui, key, body_area, max_scroll);
+        }
         self.ring_moving = ring_moving;
         if ring_moving {
             self.mark_dirty();
@@ -3253,6 +3300,7 @@ impl App {
                     }),
                     &mut self.pics,
                     show_steps.then(|| self.data.steps()),
+                    &mut self.messages,
                 );
                 self.steps_shown = steps_shown;
                 content_h
@@ -3319,6 +3367,7 @@ impl App {
 
     fn render_overlay(&mut self, p: &mut Painter, bounds: Rect) {
         match &self.overlay {
+            Overlay::Messages => self.draw_message_menu(p, bounds),
             Overlay::Upgrade => {} // Already drawn in place of the chat.
             Overlay::None => {
                 if self.keyboard_open && self.active() == Screen::Chat {
@@ -3829,6 +3878,17 @@ impl App {
         // Y = its second, L2/R2 = scroll, Menu = Settings or leave. Only what works is listed.
         match active {
             Screen::Chat => {
+                if self.messages.focused().is_some() {
+                    return Hints::new()
+                        .add(Button::Up, "")
+                        .add(Button::Down, "Messages")
+                        .add(Button::L2, "")
+                        .add(Button::R2, "Page")
+                        .add(Button::A, "Actions")
+                        .add(Button::B, "Newest")
+                        .add(Button::R1, "Hold to talk")
+                        .add(Button::X, "Type");
+                }
                 let mut h = Hints::new();
                 if self.chat_scrolled_back() {
                     h = h.add(Button::B, "Newest");

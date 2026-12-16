@@ -179,7 +179,10 @@ async def upgrade(directory, switch=None, agent="muse"):
                     reply = {'items': []}
                 if method in ('chat.send', 'requests.decide') or method.startswith('voice.'):
                     await sent.put((method, msg['params']))
-                writer.write(json.dumps(dict(id=msg['id'], ok=True, result=reply)).encode() + b'\n')
+                response = dict(id=msg['id'], ok=True, result=reply)
+                if method == 'chat.send':
+                    response = dict(id=msg['id'], ok=False, error=dict(code='rejected', message='Fixture'))
+                writer.write(json.dumps(response).encode() + b'\n')
                 await writer.drain()
                 if method == 'profile.list':
                     await streams.put(writer)
@@ -237,6 +240,11 @@ async def upgrade(directory, switch=None, agent="muse"):
                     f'so you know what changed in the app: {url} Focus on the changes that apply to our setup.')
                 assert params['expected_pairing'] == key
                 assert not params.get('request')
+                # A refused guarded draft must not have a plain Resend shortcut.
+                for button in ('up', 'a', 'start'):
+                    await asyncio.sleep(.45)
+                    print(button, file=fifo)
+                await asyncio.sleep(.45)
                 print('quit', file=fifo)
                 assert await asyncio.wait_for(app.wait(), 2) == 0 and sent.empty()
                 print(agent, 'update drafted locally. Only Start sent one message.')

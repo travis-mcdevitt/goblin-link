@@ -81,8 +81,11 @@ enum Pending {
     Stop,
     /// `voice.call_start`.
     CallStart(bool),
-    /// A send; carries the index of the optimistic local turn.
-    Send(String),
+    /// Identifies this attempt even if older history arrives first.
+    Send {
+        local_id: String,
+        plain: bool,
+    },
 }
 
 /// The turn the UI shows for a message.
@@ -119,13 +122,19 @@ fn turn_of(m: &Message) -> Turn {
 #[derive(Debug, Clone, Default)]
 struct Row {
     id: String,
+    local: bool,
+    plain: bool,
     choices: Vec<String>,
 }
 
 fn row_of(m: &Message) -> Row {
     Row {
         id: m.id.clone(),
+        plain: m.role == Role::User
+            && m.origin == goblin_ipc::types::Origin::Gadget
+            && m.attachments.as_ref().map_or(true, Vec::is_empty),
         choices: m.choices.clone(),
+        ..Row::default()
     }
 }
 
@@ -355,6 +364,9 @@ impl LiveProvider {
                 self.switching_profile = false;
                 self.connect_error = None;
                 self.pending.clear();
+                // The service could have been re-paired while we were away.
+                // A profile name does not prove this is the previous recipient.
+                self.clear_transcript();
                 self.request_all();
             }
             Err(e) => {
@@ -400,11 +412,10 @@ impl LiveProvider {
             self.restore_settings();
         }
         self.pending.clear();
-        // A message still on its way out will not be answered for now. If the daemon did
-        // take it, the history read after reconnecting puts the real row in its place.
+        // Without the acknowledgement we cannot tell whether the daemon took it.
         for (row, turn) in self.rows.iter().zip(self.turns.iter_mut()) {
-            if row.id.starts_with("local:") && turn.status == TurnStatus::Sending {
-                turn.status = TurnStatus::Failed;
+            if row.local && turn.status == TurnStatus::Sending {
+                turn.status = TurnStatus::Unconfirmed;
             }
         }
         self.older_loading = false;
@@ -471,6 +482,8 @@ impl LiveProvider {
                 reaction: None,
             },
         );
+        // A refused update or card answer must never become an unguarded resend.
+        let plain = request.is_none() && expected_pairing.is_none();
         let sent = self.send(
             ChatSendParams {
                 expected_pairing,
@@ -478,13 +491,11 @@ impl LiveProvider {
                 text: text.to_owned(),
                 request: request.map(str::to_owned),
             },
-            Pending::Send(local_id.clone()),
+            Pending::Send { local_id, plain },
         );
         if !sent {
-            if let Some(i) = self.row_index(&local_id) {
-                self.turns[i].status = TurnStatus::Failed;
-            }
-            return Err("Lost the Goblin Link service".into());
+            // A socket write may have reached the daemon. Keep one visible attempt.
+            self.device.last_error = "Delivery unknown".into();
         }
         Ok(())
     }
@@ -623,15 +634,7 @@ impl LiveProvider {
                 if let Ok(h) = serde_json::from_value::<ChatHistoryResult>(value) {
                     self.older_done = h.complete;
                     self.history_loaded = true;
-                    // Keep optimistic local turns that the daemon has not echoed yet.
-                    self.retain_rows(|r| r.id.starts_with("local:"));
-                    let local = std::mem::take(&mut self.rows);
-                    let local_turns = std::mem::take(&mut self.turns);
-                    for m in h.messages {
-                        self.upsert(&m);
-                    }
-                    self.rows.extend(local);
-                    self.turns.extend(local_turns);
+                    self.replace_history(h.messages);
                 }
             }
             Pending::Older(chat) => {
@@ -646,7 +649,7 @@ impl LiveProvider {
                     let (rows, turns): (Vec<Row>, Vec<Turn>) = h
                         .messages
                         .iter()
-                        .filter(|m| self.row_index(&m.id).is_none())
+                        .filter(|m| m.chat == chat && self.row_index(&m.id).is_none())
                         .map(|m| (row_of(m), turn_of(m)))
                         .unzip();
                     self.older_done = h.complete || rows.is_empty();
@@ -675,12 +678,18 @@ impl LiveProvider {
             }
             Pending::Profiles => {
                 self.listed_profile = None;
+                let previous = std::mem::take(&mut self.profiles);
+                let previous = previous.iter().find(|p| p.active);
+                if !ok {
+                    self.clear_transcript();
+                    return;
+                }
                 if let Ok(list) =
                     serde_json::from_value::<goblin_ipc::types::ProfileListResult>(value)
                 {
                     let mut active = list.profiles.iter().filter(|p| p.name == list.active);
                     if let Some(p) = active.next() {
-                        if ok && active.next().is_none() {
+                        if active.next().is_none() {
                             self.listed_profile = Some(p.name.clone());
                         }
                     }
@@ -700,6 +709,16 @@ impl LiveProvider {
                             },
                         })
                         .collect();
+                }
+                // A replacement may have the same profile name and agent kind.
+                let current = self.profiles.iter().find(|p| p.active);
+                if previous.is_some_and(|old| {
+                    current.map(|p| (p.agent, p.update_key()))
+                        != Some((old.agent, old.update_key()))
+                }) {
+                    self.draft_epoch = self.draft_epoch.wrapping_add(1);
+                    self.clear_transcript();
+                    self.request_history();
                 }
             }
             Pending::PairStart => {
@@ -881,13 +900,31 @@ impl LiveProvider {
                     self.device.last_error = format!("Not stopped: {err_text}");
                 }
             }
-            Pending::Send(local_id) => {
-                if !ok {
-                    if let Some(i) = self.row_index(&local_id) {
-                        self.turns[i].status = TurnStatus::Failed;
+            Pending::Send { local_id, plain } => {
+                let local = self.rows.iter().position(|r| r.local && r.id == local_id);
+                if let Some(i) = local {
+                    // A missing or malformed acknowledgement does not change what was sent.
+                    self.rows[i].plain = plain;
+                    if ok {
+                        self.acknowledge(i, value);
+                    } else {
+                        // Only an explicit refusal or a missing link proves the text
+                        // was not accepted. Never replay an answer to a card.
+                        use goblin_ipc::types::ErrorCode;
+                        let refused = matches!(
+                            r.error.as_ref().map(|e| e.code),
+                            Some(ErrorCode::Rejected | ErrorCode::NotConnected)
+                        );
+                        self.turns[i].status = if refused {
+                            TurnStatus::Failed
+                        } else {
+                            TurnStatus::Unconfirmed
+                        };
                     }
+                }
+                if !ok {
                     self.device.last_error = if err_text.is_empty() {
-                        "Message not sent".into()
+                        "Delivery unknown".into()
                     } else {
                         err_text
                     };
@@ -916,25 +953,18 @@ impl LiveProvider {
         {
             self.video = None;
         }
-        self.rows.clear();
+        self.clear_transcript();
         self.builds.clear();
         self.requests.clear();
         self.hermes_commands.clear();
         // Until the next profile's are read, none can be changed (see `App::toggle_pin`).
         self.settings.remove(crate::data::PINNED);
         self.settings_kept.remove(crate::data::PINNED);
-        self.turns.clear();
         self.sides.clear();
         self.unseen_notices = false;
         self.open_turns.clear();
-        self.suggestions.clear();
         self.activity.clear();
-        self.steps.clear();
         self.active = MAIN_CHAT.into();
-        self.history_loaded = false;
-        self.older_done = false;
-        self.older_loading = false;
-        self.older_added = 0;
         self.name.clear();
         self.avatar_dir = None;
         self.consent = Consent::for_new_profile();
@@ -948,6 +978,9 @@ impl LiveProvider {
                 self.request_all();
             }
             self.profile = s.profile.clone();
+        }
+        if self.paired_status && !s.paired {
+            self.clear_transcript();
         }
         self.paired_status = s.paired;
         self.name = s.agent.name.clone();
@@ -1140,13 +1173,17 @@ impl LiveProvider {
             }
             Event::ProfileChanged(e) => {
                 // The daemon is about to start again as the other profile: nothing of this
-                // one stays on screen while it does. (Not so after a rename, which this
-                // provider has already taken note of: it is the same account.)
+                // one stays on screen while it does. Even with a matching name, only
+                // a fresh transcript can be used as a source for a new draft.
                 if e.profile != self.profile {
                     self.switching_profile = true;
                     self.forget_profile();
                 } else {
                     self.invalidate_draft_target();
+                    self.clear_transcript();
+                    self.send(DaemonStatusParams {}, Pending::Status);
+                    self.send(goblin_ipc::types::ProfileListParams {}, Pending::Profiles);
+                    self.request_history();
                 }
                 self.device.link = LinkState::Reconnecting;
             }
@@ -1166,6 +1203,14 @@ impl LiveProvider {
                 self.invalidate_draft_target();
                 use crate::data::PairStep;
                 use goblin_ipc::types::PairPhase;
+                if e.state == PairPhase::Done
+                    && e.profile
+                        .as_deref()
+                        .map_or(true, |p| p.is_empty() || p == self.profile)
+                {
+                    self.clear_transcript();
+                    self.request_history();
+                }
                 let step = match e.state {
                     PairPhase::NeedToken => PairStep::Token,
                     PairPhase::Connecting => PairStep::Connecting,
@@ -1204,6 +1249,7 @@ impl LiveProvider {
                     _ => {}
                 }
                 if step.ended() {
+                    self.send(DaemonStatusParams {}, Pending::Status);
                     self.send(goblin_ipc::types::ProfileListParams {}, Pending::Profiles);
                 }
             }
@@ -1212,20 +1258,100 @@ impl LiveProvider {
         self.dirty = true;
     }
 
+    // A late page or send result also belongs to the transcript we just left.
+    fn clear_transcript(&mut self) {
+        self.pending.retain(|_, p| {
+            !matches!(
+                p,
+                Pending::History(_) | Pending::Older(_) | Pending::Send { .. }
+            )
+        });
+        self.rows.clear();
+        self.turns.clear();
+        self.steps.clear();
+        self.suggestions.clear();
+        self.older_done = true;
+        self.history_loaded = false;
+        self.older_loading = false;
+        self.older_added = 0;
+        self.dirty = true;
+    }
+
+    // The ack can beat the echo. An id, unlike the text, distinguishes
+    // identical attempts even if their replies arrive out of order.
+    fn acknowledge(&mut self, i: usize, value: serde_json::Value) {
+        self.turns[i].status = TurnStatus::Unconfirmed;
+        let Ok(ack) = serde_json::from_value::<goblin_ipc::types::ChatSendResult>(value) else {
+            return;
+        };
+        let id = ack
+            .message_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or(ack.turn);
+        if id.is_empty() {
+            return;
+        }
+        if let Some(echo) = self.row_index(&id) {
+            if self.turns[echo].from_user && self.turns[echo].body == self.turns[i].body {
+                self.rows.swap(i, echo);
+                self.turns.swap(i, echo);
+                self.rows.remove(echo);
+                self.turns.remove(echo);
+            }
+        } else {
+            self.rows[i].id = id;
+            self.rows[i].local = false;
+            self.turns[i].status = TurnStatus::Done;
+        }
+    }
+
+    // Keep local attempts beside the same neighbours on a history refresh.
+    // Matching old history by text would mistake a repeated message for an ack.
+    fn replace_history(&mut self, messages: Vec<Message>) {
+        let rows = std::mem::take(&mut self.rows);
+        let turns = std::mem::take(&mut self.turns);
+        for m in messages {
+            if m.chat == self.active {
+                self.upsert(&m);
+            }
+        }
+        let mut at = rows
+            .iter()
+            .filter(|r| !r.local)
+            .find_map(|r| self.row_index(&r.id))
+            .unwrap_or(self.rows.len());
+        for (row, turn) in rows.into_iter().zip(turns) {
+            if row.local {
+                self.rows.insert(at, row);
+                self.turns.insert(at, turn);
+                at += 1;
+            } else if let Some(i) = self.row_index(&row.id) {
+                at = i + 1;
+            }
+        }
+    }
+
     /// Inserts or updates a message by id. A user message echoed by the daemon replaces the
     /// optimistic local turn with the same text.
     fn upsert(&mut self, m: &Message) {
         let turn = turn_of(m);
         if let Some(i) = self.row_index(&m.id) {
             self.turns[i] = turn;
-            self.rows[i].choices = m.choices.clone();
+            self.rows[i] = row_of(m);
             return;
         }
-        if turn.from_user {
-            if let Some(i) = (0..self.rows.len())
-                .find(|&i| self.rows[i].id.starts_with("local:") && self.turns[i].body == m.text)
-            {
-                self.rows[i].id = m.id.clone();
+        if turn.from_user
+            && m.origin == goblin_ipc::types::Origin::Gadget
+            && matches!(m.state, MessageState::Sent | MessageState::Done)
+        {
+            let mut candidates = (0..self.rows.len()).filter(|&i| {
+                self.rows[i].local
+                    && self.turns[i].status == TurnStatus::Sending
+                    && self.turns[i].body == m.text
+            });
+            // With two identical sends, wait for their individual acknowledgements.
+            if let (Some(i), None) = (candidates.next(), candidates.next()) {
+                self.rows[i] = row_of(m);
                 self.turns[i] = turn;
                 return;
             }
@@ -1245,11 +1371,12 @@ impl LiveProvider {
     }
 
     fn row_index(&self, id: &str) -> Option<usize> {
-        self.rows.iter().position(|r| r.id == id)
+        self.rows.iter().position(|r| !r.local && r.id == id)
     }
 
     fn push_row(&mut self, id: String, turn: Turn) {
         self.rows.push(Row {
+            local: id.starts_with("local:"),
             id,
             ..Row::default()
         });
@@ -1279,6 +1406,38 @@ impl DataProvider for LiveProvider {
     fn main_chat(&self) -> &[Turn] {
         &self.turns
     }
+    fn message_owner(&self) -> Option<(&str, crate::data::AgentKind, u64)> {
+        if self.client.is_none()
+            || self.switching_profile
+            || !self.paired_status
+            || self.pending.values().any(|k| {
+                matches!(
+                    k,
+                    Pending::Profiles
+                        | Pending::History(_)
+                        | Pending::Status
+                        | Pending::ProfileChange
+                        | Pending::ProfileSwitch(_)
+                        | Pending::ProfileSwitchStatus(_)
+                        | Pending::PairStart
+                )
+            })
+        {
+            return None;
+        }
+        let mut active = self.profiles.iter().filter(|p| p.active);
+        let p = active.next()?;
+        if active.next().is_some() || !p.paired || p.name != self.profile || p.name.is_empty() {
+            return None;
+        }
+        Some((&p.name, p.agent?, self.draft_epoch))
+    }
+    fn message_id(&self, index: usize) -> Option<&str> {
+        Some(&self.rows.get(index)?.id)
+    }
+    fn resendable(&self, index: usize) -> bool {
+        self.rows.get(index).is_some_and(|r| r.plain)
+    }
     fn side_chats(&self) -> &[SideChat] {
         &self.sides
     }
@@ -1300,15 +1459,7 @@ impl DataProvider for LiveProvider {
             return;
         }
         self.active = id.to_owned();
-        self.rows.clear();
-        self.turns.clear();
-        self.steps.clear();
-        self.suggestions.clear();
-        self.older_done = true;
-        self.history_loaded = false;
-        self.older_loading = false;
-        self.older_added = 0;
-        self.dirty = true;
+        self.clear_transcript();
         self.request_history();
         self.send(
             ChatMarkSeenParams {
@@ -1417,7 +1568,7 @@ impl DataProvider for LiveProvider {
         let Some(oldest) = self
             .rows
             .iter()
-            .find(|r| !r.id.starts_with("local:") && !r.id.starts_with("caption:"))
+            .find(|r| !r.local && !r.id.starts_with("caption:"))
             .map(|r| r.id.clone())
         else {
             return false;
@@ -1958,8 +2109,8 @@ fn map_state(s: MessageState) -> TurnStatus {
         MessageState::Sending => TurnStatus::Sending,
         MessageState::Sent | MessageState::Done => TurnStatus::Done,
         MessageState::Streaming => TurnStatus::Replying,
-        MessageState::Failed => TurnStatus::Failed,
-        MessageState::Uncertain => TurnStatus::Unsent,
+        // Stored failures can include interrupted sends without a definitive refusal.
+        MessageState::Failed | MessageState::Uncertain => TurnStatus::Unconfirmed,
         _ => TurnStatus::Done,
     }
 }
@@ -2512,6 +2663,191 @@ mod tests {
         );
     }
 
+    fn failed_send(code: goblin_ipc::ErrorCode, plain: bool) -> LiveProvider {
+        let mut p = LiveProvider::new("/nonexistent");
+        p.push_row("local:1".into(), Turn::user("hello"));
+        p.pending.insert(
+            1,
+            Pending::Send {
+                local_id: "local:1".into(),
+                plain,
+            },
+        );
+        p.on_response(Response::failure(
+            1,
+            goblin_ipc::IpcError::new(code, "fixture"),
+        ));
+        p
+    }
+
+    #[test]
+    fn only_plain_sends_offer_resend_and_uncertain_ones_keep_the_warning() {
+        use goblin_ipc::ErrorCode::*;
+        for code in [NotConnected, Rejected] {
+            let p = failed_send(code, true);
+            assert_eq!(p.turns[0].status, TurnStatus::Failed);
+            assert!(p.resendable(0));
+            assert!(!failed_send(code, false).resendable(0));
+        }
+        for code in [Busy, Timeout, Uncertain] {
+            let p = failed_send(code, true);
+            assert_eq!(p.turns[0].status, TurnStatus::Unconfirmed);
+            assert!(p.resendable(0));
+            assert!(!failed_send(code, false).resendable(0));
+        }
+        assert_eq!(map_state(MessageState::Failed), TurnStatus::Unconfirmed);
+        assert_eq!(map_state(MessageState::Uncertain), TurnStatus::Unconfirmed);
+    }
+
+    #[test]
+    fn incomplete_or_conflicting_acknowledgements_allow_only_warned_plain_resends() {
+        for ack in [
+            serde_json::json!({}),
+            serde_json::json!({"turn":"t", "message_id":"other"}),
+        ] {
+            let mut p = LiveProvider::new("/nonexistent");
+            p.upsert(&msg(
+                "other",
+                Role::Assistant,
+                "different",
+                MessageState::Done,
+            ));
+            p.push_row("local:1".into(), Turn::user("hello"));
+            p.pending.insert(
+                1,
+                Pending::Send {
+                    local_id: "local:1".into(),
+                    plain: true,
+                },
+            );
+            p.on_response(Response::success(1, ack));
+            assert_eq!(p.turns[1].status, TurnStatus::Unconfirmed);
+            assert!(p.resendable(1));
+            assert!(!p.resendable(0));
+            assert_eq!(p.turns[0].body, "different");
+        }
+    }
+
+    #[test]
+    fn replacement_identity_in_a_profile_refresh_clears_old_resends() {
+        let mut p = failed_send(goblin_ipc::ErrorCode::Rejected, true);
+        let epoch = p.draft_epoch;
+        for id in [1, 1, 2] {
+            p.pending.insert(2, Pending::Profiles);
+            p.on_response(Response::success(2, serde_json::json!({
+                "active":"one","profiles":[{"name":"one","agent":"hermes",
+                    "paired":true,"has_sdk_token":false,"pairing_ref":format!("hermes-{id:032x}")}]
+            })));
+            assert_eq!(p.resendable(0), id == 1);
+            assert_eq!(p.draft_epoch == epoch, id == 1);
+        }
+    }
+
+    #[test]
+    fn re_pairing_the_same_profile_cannot_adopt_an_old_attempt_or_pending_page() {
+        use goblin_ipc::types::{PairPhase, PairStateEvent};
+        for agent in ["muse", "hermes"] {
+            let mut p = failed_send(goblin_ipc::ErrorCode::Rejected, true);
+            p.profile = "one".into();
+            p.paired_status = true;
+            p.pending.insert(2, Pending::History(MAIN_CHAT.into()));
+            p.on_event(Event::PairState(PairStateEvent {
+                profile: Some("one".into()),
+                state: PairPhase::Done,
+                detail: None,
+            }));
+            p.pending.insert(3, Pending::Profiles);
+            p.on_response(Response::success(
+                3,
+                serde_json::json!({
+                    "active":"one","profiles":[{"name":"one","agent":agent,
+                        "paired":true,"has_sdk_token":false}]
+                }),
+            ));
+            p.on_response(Response::success(
+                2,
+                serde_json::json!({"complete":true,
+                    "messages":[msg("old",Role::User,"private",MessageState::Sent)]
+                }),
+            ));
+            assert!(p.turns.is_empty() && p.rows.is_empty());
+            assert!(!p.resendable(0));
+        }
+    }
+
+    #[test]
+    fn retry_echo_and_history_keep_the_failed_original_in_place() {
+        let mut p = failed_send(goblin_ipc::ErrorCode::Rejected, true);
+        p.push_row(
+            "local:2".into(),
+            Turn {
+                status: TurnStatus::Sending,
+                ..Turn::user("hello")
+            },
+        );
+        let echo = msg("sent", Role::User, "hello", MessageState::Sent);
+        p.upsert(&echo);
+        let mut other = msg("other", Role::Assistant, "another chat", MessageState::Done);
+        other.chat = "side".into();
+        p.replace_history(vec![
+            other,
+            echo,
+            msg("reply", Role::Assistant, "hi", MessageState::Done),
+        ]);
+        assert_eq!(
+            p.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["local:1", "sent", "reply"]
+        );
+        assert_eq!(p.turns[0].status, TurnStatus::Failed);
+        assert_eq!(p.turns[0].body, "hello");
+        assert!(p.resendable(0));
+        assert_eq!(p.turns[1].status, TurnStatus::Done);
+    }
+
+    #[test]
+    fn identical_sends_reconcile_by_id_in_either_event_order() {
+        for echo_first in [true, false] {
+            let mut p = LiveProvider::new("/nonexistent");
+            for id in 1..=2 {
+                let local_id = format!("local:{id}");
+                p.push_row(
+                    local_id.clone(),
+                    Turn {
+                        status: TurnStatus::Sending,
+                        ..Turn::user("same")
+                    },
+                );
+                p.pending.insert(
+                    id,
+                    Pending::Send {
+                        local_id,
+                        plain: true,
+                    },
+                );
+            }
+            let echo = msg("m2", Role::User, "same", MessageState::Sent);
+            if echo_first {
+                p.upsert(&echo);
+            }
+            p.on_response(Response::success(
+                2,
+                serde_json::json!({"turn":"t2","message_id":"m2"}),
+            ));
+            if !echo_first {
+                p.upsert(&echo);
+            }
+            p.on_response(Response::failure(
+                1,
+                goblin_ipc::IpcError::new(goblin_ipc::ErrorCode::Rejected, "fixture"),
+            ));
+            assert_eq!(p.rows.len(), 2);
+            assert!(p.resendable(0));
+            assert_eq!(p.turns[0].status, TurnStatus::Failed);
+            assert_eq!(p.rows[1].id, "m2");
+            assert_eq!(p.turns[1].status, TurnStatus::Done);
+        }
+    }
+
     #[test]
     fn echo_replaces_optimistic_turn_and_reply_streams_in_place() {
         let mut p = LiveProvider::new("/nonexistent");
@@ -2759,7 +3095,7 @@ mod tests {
     /// A message on its way out when the daemon goes is not left looking sent-in-progress:
     /// the chat would seem busy for good.
     #[test]
-    fn losing_the_daemon_fails_a_message_still_sending() {
+    fn losing_the_daemon_leaves_delivery_unknown() {
         let mut p = LiveProvider::new("/nonexistent");
         p.push_row(
             "local:1".into(),
@@ -2775,10 +3111,11 @@ mod tests {
         assert!(p.agent_busy());
         p.drop_client("gone");
         assert!(!p.agent_busy());
-        assert_eq!(p.main_chat()[0].status, TurnStatus::Failed);
-        // The daemon had taken it after all: its row replaces the failed one.
+        assert_eq!(p.main_chat()[0].status, TurnStatus::Unconfirmed);
+        // A different user turn (e.g. a voice transcript) can say the same thing.
         p.upsert(&msg("u1", Role::User, "hello", MessageState::Sent));
-        assert_eq!(p.main_chat().len(), 1);
-        assert_eq!(p.main_chat()[0].status, TurnStatus::Done);
+        assert_eq!(p.main_chat().len(), 2);
+        assert_eq!(p.main_chat()[0].status, TurnStatus::Unconfirmed);
+        assert_eq!(p.main_chat()[1].status, TurnStatus::Done);
     }
 }

@@ -333,6 +333,7 @@ pub fn chat(
     pics: &mut crate::media::PictureCache,
     // What the agent is doing, when its steps are shown (see `Painter::steps_bubble`).
     steps: Option<&[String]>,
+    history: &mut super::messages::Browser,
 ) -> (f32, Option<Rect>) {
     let m = p.m();
     let pad = m.pad;
@@ -363,7 +364,13 @@ pub fn chat(
     }
     // A tuple hashes its fields in order, so this matches hashing them one by one.
     let layout_key = sprite_key(&(content_w.to_bits(), m.body.to_bits(), m.row.to_bits()));
-    let focused_now = p.ui.focus.current();
+    let selected = history.focused();
+    let focused_now = p.ui.focus.current().filter(|_| selected.is_none());
+    history.begin(
+        turns.len(),
+        transcript.y + top_inset,
+        transcript.bottom() - pad * 0.5,
+    );
     let (screen_top, screen_bottom) = (transcript.y - pad, transcript.bottom() + pad);
     for (idx, turn) in turns.iter().enumerate() {
         // A message that has just arrived rises a little and fades in.
@@ -373,6 +380,8 @@ pub fn chat(
         let prev_at = if idx == 0 { 0 } else { turns[idx - 1].at };
         let labelled = turn.at > 0 && (idx == 0 || turn.at.saturating_sub(prev_at) >= GROUP_GAP_MS);
         let key = turn_key(turn, layout_key);
+        // Focus uses the text height. The full row can include several screens of tiles.
+        let bubble_key = key ^ 0xB0BB_1E00_0000_0001;
         let media_ids = MEDIA_FOCUS_BASE + media_index
             ..MEDIA_FOCUS_BASE + media_index + turn.media.len() as u64;
         let holds_focus = focused_now.is_some_and(|id| media_ids.contains(&id));
@@ -383,6 +392,8 @@ pub fn chat(
             if let Some(lead) = lead {
                 let (top, bottom) = (next_y, next_y + lead + h);
                 if bottom < screen_top || top > screen_bottom {
+                    let text_h = pics.heights.get(&bubble_key).copied().unwrap_or(h);
+                    history.record(idx, turn, top + lead, text_h, scroll);
                     media_index += turn.media.len() as u64;
                     next_y = bottom + pad * 0.9;
                     continue;
@@ -413,6 +424,7 @@ pub fn chat(
         let y = top + lift;
         let area = Rect::new(transcript.x + pad, y, content_w, 0.0);
         // The bubble (or Muse's panel) and the reaction hanging off it.
+        let focused = selected == Some(idx);
         let bubble = |p: &mut Painter, area: Rect| {
             let h = if !turn.media.is_empty() && turn.body.trim().is_empty() {
                 0.0 // media only: no empty bubble
@@ -433,6 +445,16 @@ pub fn chat(
                     p.agent_panel(area, &panel)
                 }
             };
+            if focused && h > 0. && !turn.body.trim().is_empty() {
+                // The widget records the exact text bubble, excluding its status and media.
+                let border = m.focus.max(2.);
+                p.canvas.stroke_rrect(
+                    p.ui.last_bubble.inflate(border * 0.5),
+                    m.radius_card + border * 0.5,
+                    border,
+                    p.theme.pal.accent,
+                );
+            }
             match turn.reaction.as_deref() {
                 Some(emoji) if h > 0.0 => h + p.reaction_pill(emoji),
                 _ => h,
@@ -442,18 +464,16 @@ pub fn chat(
         // then only moved. One still arriving (rising, or Muse still writing it) changes
         // every frame and is drawn in place.
         let settled = rising.is_none() && turn.status != TurnStatus::Replying;
-        let bubble_key = key ^ 0xB0BB_1E00_0000_0001;
         let mut h = if settled {
             let known = match pics.heights.get(&bubble_key) {
                 Some(&h) => h,
                 None => p.muted(|p| bubble(p, area)),
             };
-            pics.heights.insert(bubble_key, known);
             if known > 0.0 {
                 // Room around it for what a bubble draws past its own edge.
                 let room = (pad * 0.4).ceil();
                 p.sprite(
-                    bubble_key,
+                    bubble_key ^ (u64::from(focused) << 32),
                     Rect::new(transcript.x, y - room, transcript.w, known + room * 2.0),
                     false,
                     |p, r| bubble(p, Rect::new(r.x + pad, r.y + room, content_w, 0.0)),
@@ -464,6 +484,8 @@ pub fn chat(
         } else {
             bubble(p, area)
         };
+        pics.heights.insert(bubble_key, h);
+        history.record(idx, turn, y, h, scroll);
         // Pictures and clips sit under the bubble, outside it, as tiles (two to a row). Each
         // can take focus; A opens it full screen.
         if !turn.media.is_empty() {
@@ -505,7 +527,7 @@ pub fn chat(
                     media_tile(p, pics, item, r);
                     0.0
                 });
-                if p.ui.focus.is_focused(id) {
+                if focused_now == Some(id) {
                     p.focus_ring(tile, m.radius_card);
                 }
                 p.focusable(id, tile, 1);
@@ -707,7 +729,7 @@ pub fn chat(
             composer,
             quick,
             request.map(|(item, _)| item),
-            p.ui.focus.current(),
+            focused_now,
             data.call().is_some(),
             layout_key,
         );
@@ -730,7 +752,7 @@ pub fn chat(
                 }
                 let r = Rect::new(cx, chips_row.cy() - chip_h * 0.5, w, chip_h);
                 let id = 100 + i as u64;
-                let focused = p.ui.focus.is_focused(id);
+                let focused = focused_now == Some(id);
                 match key {
                     Some(button) => {
                         p.chip(r, "", false, focused);
@@ -756,7 +778,7 @@ pub fn chat(
                 composer_row.w,
                 m.row,
             );
-            let focused = p.ui.focus.is_focused(1);
+            let focused = focused_now == Some(1);
             p.canvas.fill_rrect(comp, comp.h * 0.5, p.theme.pal.subtle);
             // The composer names its real controls: X types, F1 (hold) talks, Start sends a draft.
             // (Android's "+" and mic are touch targets; here they are buttons.)
@@ -901,7 +923,7 @@ pub fn time_label_from(at: (i32, i32, i32, i32, i32, i32), now: (i32, i32), age_
 
 /// What a chat message's height depends on, as one number: its text, state, reaction and
 /// media, and the layout it is drawn in (`layout`).
-fn turn_key(turn: &crate::data::Turn, layout: u64) -> u64 {
+pub(super) fn turn_key(turn: &crate::data::Turn, layout: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     layout.hash(&mut h);

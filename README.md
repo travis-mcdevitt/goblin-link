@@ -74,8 +74,9 @@ Step by step, with tokens, profiles and what to do when it fails: [docs/pairing.
 | X | Type |
 | Hold R1 | Talk: sends a voice note when you let go |
 | Start | Send what you typed |
-| A | Select |
-| L2 / R2 | Scroll |
+| A | Select or open a message’s actions |
+| Up / Down | Move through messages |
+| L2 / R2 | Page through chat |
 | D-pad left | Your chats |
 | B | Back to the newest message, or to the main chat |
 | Y | Hermes: its commands, and Stop while it replies |

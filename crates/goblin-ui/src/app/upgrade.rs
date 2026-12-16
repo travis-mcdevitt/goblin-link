@@ -274,6 +274,7 @@ impl App {
         }
         let clear = self.active() == Screen::Chat
             && self.data.active_chat() == MAIN_CHAT
+            && self.messages.focused().is_none()
             && self.talk_button.is_none()
             && !self.keyboard_open
             && self.composer.is_empty()
