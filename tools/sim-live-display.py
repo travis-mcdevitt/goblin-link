@@ -228,7 +228,10 @@ async def upgrade(directory, switch=None, agent="muse"):
                 print('start', file=fifo)
                 method, params = await asyncio.wait_for(sent.get(), 2)
                 assert method == 'chat.send' and params['chat'] == 'main'
-                url = f'https://github.com/travis-mcdevitt/goblin-link/releases/tag/{tag}'
+                sha = os.environ.get('EXPECTED_NOTES_COMMIT')
+                base = 'https://github.com/travis-mcdevitt/goblin-link'
+                url = f'{base}/blob/{sha}/RELEASE-NOTES.txt' if sha else f'{base}/releases/tag/{tag}'
+                print('Expected draft link', url, flush=True)
                 assert params['text'] == (
                     f'Hi {name}, I updated Goblin Link to {tag}. Read these release notes '
                     f'so you know what changed in the app: {url} Focus on the changes that apply to our setup.')

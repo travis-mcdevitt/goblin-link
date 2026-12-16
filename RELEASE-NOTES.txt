@@ -1,10 +1,12 @@
 Device
-Each profile shows what changed after an update. You can edit a message with a link to the release notes before sending it.
+Each profile can show what’s new. Draft a message to help your agent understand the update. Only Start sends it.
+Scroll to a message and press A for actions. If a message may have been sent, resending it could send it twice.
 
 Muse
-Try experimental video calls in Settings → Alerts → Live video. It’s off by default. Muse’s media server sees your public IP address. You share audio only. Follow-up speech may be missed.
-Portrait video blends into the background. Calls keep more of what you say when the mic delivers audio in bursts.
-Ask for a guide to your handheld.
+Experimental video calls are off by default. To try them, go to Settings → Alerts → Live video.
+Muse can send video. You send only audio. Muse’s media server can see your public IP address.
+Ask Muse which buttons to use on your handheld.
 
 Hermes
-Press Y to open your commands and pin favorites.
+Press Y to see commands and skills. Press Y on one to pin it.
+Update the Hermes plugin for the full list.

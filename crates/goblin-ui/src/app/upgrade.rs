@@ -14,6 +14,42 @@ const TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const MARKER: &str = "last-update";
 const LAST_UNMARKED: &str = "v0.1.1";
 
+// A private test build has no release page. Accept only a full Git commit
+// on a dev build, never a URL, branch, or runtime setting.
+const NOTES_COMMIT: Option<&str> = option_env!("GOBLIN_TEST_NOTES_COMMIT");
+const fn valid_commit(sha: &str) -> bool {
+    let bytes = sha.as_bytes();
+    if bytes.len() != 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+const _: () = if let Some(sha) = NOTES_COMMIT {
+    assert!(valid_commit(sha), "expected a full lowercase Git commit");
+    assert!(
+        matches!(
+            env!("CARGO_PKG_VERSION_PRE").as_bytes(),
+            [b'd', b'e', b'v', b'.', _, ..]
+        ),
+        "test notes require a dev build"
+    );
+};
+
+fn notes_url() -> String {
+    const REPO: &str = "https://github.com/travis-mcdevitt/goblin-link";
+    match NOTES_COMMIT {
+        Some(sha) => format!("{REPO}/blob/{sha}/RELEASE-NOTES.txt"),
+        None => format!("{REPO}/releases/tag/{TAG}"),
+    }
+}
+
 // Follow this project’s build order: v1.2.3 < v1.2.3-dev.2 < v1.2.4.
 fn version(tag: &str) -> Option<[u32; 4]> {
     fn number(s: &str) -> Option<u32> {
@@ -368,7 +404,7 @@ impl App {
                     format!("Hi {}, ", name.trim())
                 };
                 self.composer = format!(
-                    "{greeting}I updated Goblin Link to {TAG}. Read these release notes so you know what changed in the app: https://github.com/travis-mcdevitt/goblin-link/releases/tag/{TAG} Focus on the changes that apply to our setup."
+                    "{greeting}I updated Goblin Link to {TAG}. Read these release notes so you know what changed in the app: {} Focus on the changes that apply to our setup.", notes_url()
                 );
                 self.kb = KeyboardState::default();
                 self.keyboard_open = true;
@@ -447,6 +483,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_notes_accept_only_a_full_commit() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert!(valid_commit(sha));
+        for bad in [
+            "",
+            "main",
+            "https://example.org",
+            &sha[..39],
+            &sha.to_uppercase(),
+            &format!("{sha}/other"),
+            &"/".repeat(40),
+        ] {
+            assert!(!valid_commit(bad));
+        }
+    }
 
     #[test]
     fn fresh_legacy_relaunch_rollback_and_numeric_upgrades() {
@@ -538,9 +591,13 @@ mod tests {
         assert!(!app.composer.contains('\n'));
         assert!(body.contains("optional message helps your agent understand this app update"));
         assert!(!app.composer.contains("Try video"));
-        assert!(app.composer.contains(&format!(
-            "https://github.com/travis-mcdevitt/goblin-link/releases/tag/{TAG} "
-        )));
+        assert_eq!(
+            app.composer
+                .split_whitespace()
+                .filter(|word| word.starts_with("https://"))
+                .collect::<Vec<_>>(),
+            [notes_url()]
+        );
         assert_eq!(app.data.main_chat().len(), count);
         let draft = app.composer.clone();
         tap(&mut app, &mut ui, Button::Start);

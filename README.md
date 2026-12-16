@@ -13,7 +13,7 @@ talk with it, and let it act on the handheld as far as you allow.
 
 - **Chat** with your agent, in a main chat and side chats, with pictures and clips in replies.
 - **Voice notes:** hold R1 and talk.
-- **Calls** (Muse only).
+- **Voice calls** (Muse only).
 - **Alerts:** lights and vibration when a reply arrives while the app is closed.
 - **Profiles:** several agents or accounts on one handheld, each with its own chats, files
   and permissions.
@@ -51,10 +51,8 @@ To update, install over the old folder and open the app once. Profiles and pairi
 kept, and so is **Connect when the handheld starts**, except after an update from v0.1.0:
 turn it on once more. It is off after a fresh install.
 
-After an update, each profile shows what changed the next time you use it.
-Press **B** to dismiss the notes. When connected, press **A** to draft a message
-that helps your agent understand the update. It includes a link to that version’s
-release notes. Edit it and press **Start** to send.
+After an update, you can press **A** to draft a message that helps your
+agent understand what changed. Edit it and press **Start** to send.
 
 ## Pair
 

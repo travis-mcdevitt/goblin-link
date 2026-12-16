@@ -101,6 +101,11 @@ Stable builds use the matching changelog entry already there. The UI embeds that
 The Pak includes it as `WHATS-NEW.txt` with the tag. The publish job checks its digest
 against the planned text and uses the file as the GitHub release notes.
 
+For an unpublished test build only, export `GOBLIN_TEST_NOTES_COMMIT=$(git rev-parse HEAD)`
+and build a clean archive of that commit after stamping the dev version there.
+The draft links to that commit’s `RELEASE-NOTES.txt` in this repository. The link
+works once the commit is pushed. Leave the variable unset for releases.
+
 The launcher selects the existing data directory, including the older `musegadget`
 location. It keeps one tag in `last-update` outside the Pak. A fresh install records
 its version silently. After an upgrade, `update-offers` records which profiles
