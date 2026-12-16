@@ -102,7 +102,9 @@ replace it. Both checks run through the container runner. They need no
 account, audio hardware, handheld or SDK checkout.
 
 The first check covers the default setting, explicit video and a pending
-approval. The second runs the native UI at 1024 × 768 against the IPC server
+approval. It also redraws the controls over at most ten pictures and checks
+that the copy count exceeds the number of uploads. The second runs the
+native UI at 1024 × 768 against the IPC server
 with fixture replies. The real daemon call loop, speaker worker, private
 video socket, FFmpeg and SDL run together. A synthetic peer exchanges PCM
 at 20 ms intervals and sends a moving 448 × 768 H.264 pattern at 25 fps.

@@ -14,7 +14,7 @@ EXAMPLES = json.loads((ROOT / "docs/ipc-examples.json").read_text())["methods"]
 PICTURE = (ROOT / "crates/goblin-ui/src/probe.h264").read_bytes()
 
 
-async def exercise(directory, enabled, approval=False):
+async def exercise(directory, enabled, approval=False, held=False):
     control = directory / "active"
     frames = directory / ".video-c-1.sock"
     keys = directory / "keys"
@@ -38,10 +38,18 @@ async def exercise(directory, enabled, approval=False):
                 if method.startswith("voice."):
                     await pressed.put((method, msg["params"]))
                 writer.write(json.dumps({"id": msg["id"], "ok": True, "result": reply}).encode() + b"\n")
-                if method == "voice.call_start":
-                    data = {"state": "speaking", "muted": False, "seconds": 1.0}
-                    writer.write(json.dumps({"seq": 4412, "event": "voice.call", "data": data}).encode() + b"\n")
                 await writer.drain()
+                if method == "voice.call_start":
+                    # Repaint the controls repeatedly between sparse frames. A
+                    # fresh texture upload for each redraw must fail this case.
+                    for i in range(13 if held else 1):
+                        if i:
+                            await asyncio.sleep(.2)
+                        state = "listening" if i % 2 else "speaking"
+                        data = {"state": state, "muted": False, "seconds": 1.0 + i * .2}
+                        event = {"seq": 4412 + i, "event": "voice.call", "data": data}
+                        writer.write(json.dumps(event).encode() + b"\n")
+                        await writer.drain()
                 if method == "settings.get":
                     ready.set()
         except (ConnectionError, BrokenPipeError):
@@ -53,13 +61,13 @@ async def exercise(directory, enabled, approval=False):
         try:
             assert enabled, "video connected without opt-in"
             assert await reader.readexactly(1) == b"R"
-            for i in range(160):
+            for i in range(10 if held else 160):
                 writer.write(struct.pack(">I", len(PICTURE)) + PICTURE)
                 await writer.drain()
                 if i == 4:
                     assert await reader.readexactly(1) == b"L"
                     live.set()
-                await asyncio.sleep(.04)
+                await asyncio.sleep(1 if held and i >= 4 else .04)
         except ConnectionError:
             pass
         finally:
@@ -109,6 +117,9 @@ async def exercise(directory, enabled, approval=False):
                     if approval:
                         assert not copies, stats
                         print("Pending approval remained above video")
+                    elif held:
+                        assert copies and 1 <= int(copies[2]) <= 10 < int(copies[1]), stats
+                        print("Held picture", copies[0])
                     else:
                         assert copies and 60 <= int(copies[2]) <= min(160, int(copies[1])), stats
                         print(copies[0])
@@ -125,6 +136,8 @@ async def main():
     for enabled, approval in [(False, False), (True, False), (True, True)]:
         with tempfile.TemporaryDirectory() as tmp:
             await exercise(Path(tmp), enabled, approval)
+    with tempfile.TemporaryDirectory() as tmp:
+        await exercise(Path(tmp), True, held=True)
 
 
 if __name__ == "__main__":
