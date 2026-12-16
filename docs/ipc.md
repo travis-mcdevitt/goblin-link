@@ -140,8 +140,9 @@ Video is absent for ordinary calls. The experimental build requires both
 The event can report `starting`, `live` or `unavailable`. A local client first
 checks its decoder, then connects to `.video-<call>.sock` (using the returned `c-<digits>` call ID) in the daemon runtime directory
 and writes ASCII R. Each incoming picture is a big-endian u32 length and one
-Annex B H.264 access unit (at most 256 KiB). The client writes L on display,
-K to request a keyframe and closes the stream to stop video. This socket carries
+Annex B H.264 access unit (at most 256 KiB). The client writes L on the first decoded
+picture after a keyframe, including after a relay overflow without a decoder
+restart. It writes K to request a keyframe and closes the stream to stop video. This socket carries
 no audio, microphone data or call commands. Losing the picture leaves the
 audio call running. Direct media has no captions or server-side interruption.
 

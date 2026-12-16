@@ -158,7 +158,7 @@ async fn display(
     let mut failures = 0;
     let mut decoder_deadline = Instant::now() + GAP;
     let mut last_input = Instant::now();
-    let mut live = false;
+    let mut acknowledged = false;
     loop {
         // Keep a partial read alive while consuming output and handling stalls.
         let unit = read_unit(&mut input);
@@ -181,7 +181,6 @@ async fn display(
                         let changed=info.size.is_some_and(|sz|stream.as_ref().is_some_and(|s|sz!=s.size));
                         if changed {
                             tx.send_replace(View::Unavailable);
-                            live=false;
                             stream=None;
                         }
                         if stream.is_none() && info.idr {
@@ -192,6 +191,11 @@ async fn display(
                             }
                         }
                         if let Some(s)=stream.as_mut(){
+                            // Overflow resets the relay even if the decoder stays open.
+                            // Confirm the first picture after each new keyframe.
+                            if info.idr {
+                                acknowledged = false;
+                            }
                             last_input=Instant::now();
                             if matches!(tokio::time::timeout_at(decoder_deadline,s.feed(&data)).await,Ok(Ok(()))){break}
                             fault=true;
@@ -207,7 +211,10 @@ async fn display(
                     if let Some(picture)=picture{
                         decoder_deadline=Instant::now()+GAP;
                         tx.send_replace(View::Live(picture));
-                        if !live {feedback.write_u8(b'L').await?; live=true;}
+                        if !acknowledged {
+                            feedback.write_u8(b'L').await?;
+                            acknowledged = true;
+                        }
                         continue;
                     }
                     fault=true;
@@ -219,7 +226,6 @@ async fn display(
                 }
             }
             stream = None;
-            live = false;
             tx.send_replace(View::Unavailable);
             if fault {
                 failures += 1;

@@ -168,6 +168,29 @@ async fn slow_display_is_bounded_and_disconnect_does_not_block() {
     r.push(unit(true, 4));
     assert_eq!(stream.read_u32().await.unwrap(), 4);
     assert_eq!(stream.read_u32().await.unwrap(), 0x07070707);
+    // Feedback for a buffered picture can cross a reset. A new keyframe
+    // must be accepted and acknowledged before we report live again.
+    stream.write_all(b"KL").await.unwrap();
+    timeout(Duration::from_secs(1), async {
+        while !r.needs_key() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!r.live(), "old picture revived a reset stream");
+    r.push(unit(true, 4));
+    assert_eq!(stream.read_u32().await.unwrap(), 4);
+    assert_eq!(stream.read_u32().await.unwrap(), 0x07070707);
+    assert!(!r.live());
+    stream.write_u8(b'L').await.unwrap();
+    timeout(Duration::from_secs(1), async {
+        while !r.live() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     for _ in 0..3 {
         r.push(unit(true, MAX_UNIT));
     }

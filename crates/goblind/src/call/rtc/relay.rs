@@ -108,7 +108,9 @@ impl Relay {
         })
     }
     pub fn live(&self) -> bool {
-        !self.send.is_closed() && self.feedback.live.load(Ordering::Acquire)
+        !self.send.is_closed()
+            && self.epoch == Some(self.feedback.epoch.load(Ordering::Acquire))
+            && self.feedback.live.load(Ordering::Acquire)
     }
     pub fn needs_key(&self) -> bool {
         !self.send.is_closed() && self.epoch != Some(self.feedback.epoch.load(Ordering::Acquire))
@@ -130,6 +132,11 @@ impl Relay {
             self.feedback.reset();
             return;
         };
+        // Ignore any late acknowledgment from before the reset. Clear it
+        // before publishing the keyframe so a fast new reply is retained.
+        if self.epoch != Some(epoch) {
+            self.feedback.live.store(false, Ordering::Release);
+        }
         if self
             .send
             .try_send(Queued {

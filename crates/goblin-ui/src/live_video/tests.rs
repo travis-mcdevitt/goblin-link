@@ -146,6 +146,31 @@ async fn blocked_child_is_stopped_and_cancellation_does_not_wait() {
 }
 
 #[tokio::test]
+async fn fresh_keyframe_confirms_recovery_without_restarting_decoder() {
+    // Simulate one decoder that returns one picture per complete probe.
+    let (_dir, decoder) = fixture(&format!(
+        "printf 'YUV4MPEG2 W448 H768 C420\\n'\n\
+         for n in 1 2; do\n\
+           head -c {} >/dev/null\n\
+           printf 'FRAME\\n'\n\
+           head -c 516096 /dev/zero\n\
+         done\nexec sleep 10",
+        PROBE.len()
+    ));
+    let (mut sender, _view, worker) = start(decoder).await;
+    for _ in 0..2 {
+        send(&mut sender, PROBE).await;
+        let ack = timeout(Duration::from_millis(750), sender.read_u8()).await;
+        assert_eq!(
+            ack.expect("missing keyframe acknowledgement").unwrap(),
+            b'L'
+        );
+    }
+    drop(sender);
+    assert!(worker.await.unwrap().is_err());
+}
+
+#[tokio::test]
 async fn late_picture_does_not_extend_the_two_second_input_gap() {
     // A buffered picture can surface well after the last complete input.
     let (_dir, decoder) = fixture(
@@ -200,13 +225,18 @@ async fn real_decode_gap_and_resize() {
     };
     assert_eq!(frame.size(), (448, 768));
     assert!(frame.rgb()[0] > 245);
-    assert_eq!(
-        tokio::time::timeout_at(last_sent + Duration::from_secs(2), sender.read_u8())
+    // Repeated probes may each acknowledge another decoded keyframe.
+    // The original input deadline still covers all of them.
+    loop {
+        let ack = tokio::time::timeout_at(last_sent + Duration::from_secs(2), sender.read_u8())
             .await
             .unwrap()
-            .unwrap(),
-        b'K'
-    );
+            .unwrap();
+        if ack == b'K' {
+            break;
+        }
+        assert_eq!(ack, b'L');
+    }
     assert!(matches!(*view.borrow_and_update(), View::Unavailable));
     for size in ["320x240", "448x768"] {
         for unit in generate(size, "8").await {
