@@ -353,6 +353,13 @@ async fn decoder_soak() {
     let start = Instant::now();
     for i in 0..15251 {
         sleep_until(start + Duration::from_millis(i as u64 * 40)).await;
+        // The real relay reads acknowledgments throughout the call. Leaving
+        // them queued here would eventually block the simulated display.
+        let mut feedback = [0; 64];
+        match sender.try_read(&mut feedback) {
+            Ok(n) => assert!(n > 0 && feedback[..n].iter().all(|&b| b == b'L')),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+        }
         send(&mut sender, &units[i % units.len()]).await;
         if view.has_changed().unwrap() {
             assert!(matches!(*view.borrow_and_update(), View::Live(_)));
