@@ -151,7 +151,7 @@ async def exercise(directory, enabled, approval=False, held=False):
                 print((await app.stderr.read()).decode())
 
 
-async def upgrade(directory, switch=None):
+async def upgrade(directory, switch=None, agent="muse"):
     """Exercise the native composer against an isolated, synthetic daemon."""
     control, keys = directory / 'active', directory / 'keys'
     marker = directory / 'last-update'
@@ -160,6 +160,8 @@ async def upgrade(directory, switch=None):
     ready = asyncio.Event()
     sent = asyncio.Queue()
     streams = asyncio.Queue()
+    key = agent + '-' + '1' * 32
+    name = 'Pip' if agent == 'muse' else 'Nori'
 
     async def ipc(reader, writer):
         try:
@@ -167,6 +169,11 @@ async def upgrade(directory, switch=None):
                 msg = json.loads(line)
                 method = msg['method']
                 reply = EXAMPLES.get(method, {}).get('result', {})
+                if method == 'profile.list':
+                    reply = dict(active='dev', profiles=[dict(name='dev', paired=True,
+                                 has_sdk_token=True, agent=agent, pairing_ref=key)])
+                if method == 'daemon.status':
+                    reply = dict(reply, agent={'name': name})
                 if method == 'requests.list':
                     reply = {'items': []}
                 if method in ('chat.send', 'requests.decide') or method.startswith('voice.'):
@@ -220,12 +227,17 @@ async def upgrade(directory, switch=None):
                 print('start', file=fifo)
                 method, params = await asyncio.wait_for(sent.get(), 2)
                 assert method == 'chat.send' and params['chat'] == 'main'
-                changes = ' '.join(pak['changelog'][tag].split())
-                assert params['text'] == f'I updated to Goblin Link {tag}. {changes} What should I try first?'
+                facts = pak['changelog'][tag]
+                if facts.startswith('Device\n'):
+                    sections = dict(part.split('\n', 1) for part in facts.split('\n\n'))
+                    facts = sections['Device'] + ' ' + sections[agent.title()]
+                changes = ' '.join(facts.split())
+                assert params['text'] == f'Hi {name}, I updated to Goblin Link {tag}. {changes} What should I try first?'
+                assert params['expected_pairing'] == key
                 assert not params.get('request')
                 print('quit', file=fifo)
                 assert await asyncio.wait_for(app.wait(), 2) == 0 and sent.empty()
-                print('Update notes drafted locally. Only Start sent one message.')
+                print(agent, 'update drafted locally. Only Start sent one message.')
         finally:
             if app.returncode is None:
                 app.kill()
@@ -236,6 +248,8 @@ async def main():
     for switch in [None, 'event', 'reconnect']:
         with tempfile.TemporaryDirectory() as tmp:
             await upgrade(Path(tmp), switch)
+    with tempfile.TemporaryDirectory() as tmp:
+        await upgrade(Path(tmp), agent='hermes')
     for enabled, approval in [(False, False), (True, False), (True, True)]:
         with tempfile.TemporaryDirectory() as tmp:
             await exercise(Path(tmp), enabled, approval)

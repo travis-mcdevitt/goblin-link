@@ -775,6 +775,9 @@ pub struct BuildsRemoveParams {
 /// Profile summary of `profile.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileInfo {
+    /// Opaque local pairing reference, independent of the profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_ref: Option<String>,
     pub name: String,
     pub paired: bool,
     pub has_sdk_token: bool,
@@ -1011,6 +1014,9 @@ pub const MAX_SUGGESTIONS: usize = 6;
 /// Params of `chat.send`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSendParams {
+    /// Optional exact recipient for a locally composed update question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pairing: Option<String>,
     pub chat: ChatId,
     pub text: String,
     /// The request whose card the client showed in the chat as the owner wrote (an id from

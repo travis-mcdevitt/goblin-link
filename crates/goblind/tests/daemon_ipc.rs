@@ -291,6 +291,7 @@ async fn chat_send_streams_events_even_when_the_gadget_name_is_forbidden() {
 
     let result: ChatSendResult = client
         .request(ChatSendParams {
+            expected_pairing: None,
             chat: "main".into(),
             text: "hi".into(),
             request: None,
@@ -353,6 +354,7 @@ async fn a_message_that_creates_its_chat_is_sent_first_and_reported_honestly() {
     // The main chat always exists, so there a missing stream is an error and nothing is sent.
     let main = client
         .request(ChatSendParams {
+            expected_pairing: None,
             chat: "main".into(),
             text: "hi".into(),
             request: None,
@@ -364,6 +366,7 @@ async fn a_message_that_creates_its_chat_is_sent_first_and_reported_honestly() {
     let sent: ChatSendResult = tokio::time::timeout(
         Duration::from_secs(15),
         client.request(ChatSendParams {
+            expected_pairing: None,
             chat: "c-new".into(),
             text: "hi".into(),
             request: None,
@@ -1820,4 +1823,38 @@ async fn offline_pairing_releases_its_window_and_saved_tokens_skip_the_page() {
     .await
     .unwrap();
     assert_eq!(profile.sdk_token().unwrap().unwrap(), token);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_send_rejects_replaced_pairing_on_the_same_profile() {
+    use goblin_store::profiles::{Pairing, Secret};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProfileStore::open(Layout::new(tmp.path().join("data"))).unwrap();
+    let p = store.create("test").unwrap();
+    store.set_active("test").unwrap();
+    let pair = Pairing::new(Secret::new("fake"), Secret::new("synthetic"), 1);
+    p.save_new_pairing(&pair).unwrap();
+    let h = start_profile(tmp, script_with_reply(), None).await;
+    let client = connect(&h.socket).await;
+    let list = client.request(ProfileListParams {}).await.unwrap();
+    let key = list.profiles[0].pairing_ref.clone().unwrap();
+    let send = |expected_pairing| ChatSendParams {
+        chat: "main".into(),
+        text: "Edited draft".into(),
+        request: None,
+        expected_pairing: Some(expected_pairing),
+    };
+    assert!(client
+        .request(send(key.clone()))
+        .await
+        .unwrap()
+        .turn
+        .starts_with("t-"));
+    p.save_new_pairing(&pair).unwrap();
+    assert!(client.request(send(key)).await.is_err());
+    // The old connection still exists until the daemon restarts.
+    assert!(client
+        .request(send(p.pairing_ref().unwrap()))
+        .await
+        .is_err());
 }

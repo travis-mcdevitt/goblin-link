@@ -173,6 +173,8 @@ impl AgentKind {
 /// One profile (an agent this handheld can serve), as the app lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileEntry {
+    /// Local random reference. It follows the pairing across profile renames.
+    pub pairing_ref: Option<String>,
     /// The profile's name.
     pub name: String,
     /// The one being served now.
@@ -181,6 +183,19 @@ pub struct ProfileEntry {
     pub paired: bool,
     /// Which kind, once paired.
     pub agent: Option<AgentKind>,
+}
+
+impl ProfileEntry {
+    /// Only the matching provider can offer an update for this pairing.
+    pub fn update_key(&self) -> Option<&str> {
+        let key = self.pairing_ref.as_deref()?;
+        let suffix = key.strip_prefix(match self.agent? {
+            AgentKind::Muse => "muse-",
+            AgentKind::Hermes => "hermes-",
+        })?;
+        (self.paired && suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(key)
+    }
 }
 
 /// How far a pairing has got.
@@ -353,6 +368,13 @@ pub trait DataProvider {
     /// Sends a user message to the open chat. `request` is the card the owner last saw
     /// there, which the words may answer. `Err` carries a short message for a toast.
     fn send_user(&mut self, text: &str, request: Option<&str>) -> Result<(), String>;
+    /// Send only after the owner presses Start for this exact recipient.
+    fn send_update(&mut self, text: &str, key: &str, epoch: u64) -> Result<(), String> {
+        if self.update_target() != Some((key, epoch)) {
+            return Err("Profile changed".into());
+        }
+        self.send_user(text, None)
+    }
     /// Opens a chat by id ([`MAIN_CHAT`] or a side chat id).
     fn open_chat(&mut self, id: &str);
     /// Starts a new side chat and opens it. Muse creates it with its first message.
@@ -397,9 +419,9 @@ pub trait DataProvider {
     fn profiles(&self) -> Vec<ProfileEntry> {
         Vec::new()
     }
-    /// Confirmed Muse profile and connection generation for an update draft.
+    /// Confirmed pairing and connection generation for an update draft.
     /// A provider that cannot confirm the recipient must decline.
-    fn muse_draft_target(&self) -> Option<(&str, u64)> {
+    fn update_target(&self) -> Option<(&str, u64)> {
         None
     }
     /// The kind of agent the profile in use is paired with.
@@ -765,12 +787,14 @@ impl MockProvider {
             autostart: Some(false),
             profiles: vec![
                 ProfileEntry {
+                    pairing_ref: Some("muse-11111111111111111111111111111111".into()),
                     name: "personal".into(),
                     active: true,
                     paired: true,
                     agent: Some(AgentKind::Muse),
                 },
                 ProfileEntry {
+                    pairing_ref: Some("muse-22222222222222222222222222222222".into()),
                     name: "work".into(),
                     active: false,
                     paired: true,
@@ -952,11 +976,11 @@ impl DataProvider for MockProvider {
     fn profiles(&self) -> Vec<ProfileEntry> {
         self.profiles.clone()
     }
-    fn muse_draft_target(&self) -> Option<(&str, u64)> {
+    fn update_target(&self) -> Option<(&str, u64)> {
         let mut active = self.profiles.iter().filter(|p| p.active);
         let p = active.next()?;
-        (active.next().is_none() && p.paired && p.agent == Some(AgentKind::Muse))
-            .then_some((&p.name, 0))
+        let key = p.update_key()?;
+        active.next().is_none().then_some((key, 0))
     }
     fn switch_profile(&mut self, name: &str) -> Result<(), String> {
         if !self.profiles.iter().any(|p| p.name == name) {
@@ -973,6 +997,7 @@ impl DataProvider for MockProvider {
             .find(|n| !self.profiles.iter().any(|p| &p.name == n))
             .unwrap_or_default();
         self.profiles.push(ProfileEntry {
+            pairing_ref: None,
             agent: None,
             name: name.clone(),
             active: false,

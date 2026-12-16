@@ -148,6 +148,7 @@ async fn pipelined_replies_match_out_of_order() {
     let srv = start();
     let c = Client::connect(&srv.path, opts()).await.unwrap();
     let send = |t: &str| ChatSendParams {
+        expected_pairing: None,
         chat: "main".into(),
         text: t.into(),
         request: None,
@@ -176,6 +177,7 @@ async fn request_timeout_leaves_connection_usable() {
     let e = c
         .request_timeout(
             ChatSendParams {
+                expected_pairing: None,
                 chat: "main".into(),
                 text: "slow".into(),
                 request: None,
@@ -510,6 +512,7 @@ fn blocking_client_request_subscribe_and_poll() {
     assert!(c.try_recv().unwrap().is_none());
     let id = c
         .send(ChatSendParams {
+            expected_pairing: None,
             chat: "main".into(),
             text: "poll".into(),
             request: None,

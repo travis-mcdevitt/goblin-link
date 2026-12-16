@@ -51,8 +51,9 @@ To update, install over the old folder and open the app once. Profiles and pairi
 kept, and so is **Connect when the handheld starts**, except after an update from v0.1.0:
 turn it on once more. It is off after a fresh install.
 
-On the update screen, **Ask Muse** opens a draft. Edit it and press **Start** to send,
-or press **B** on the update screen to dismiss it.
+After an update, each paired profile shows its own changes the next time you use it.
+Press **B** to dismiss them or **A** to draft a question for the agent shown.
+Edit the draft and press **Start** to send it.
 
 ## Pair
 

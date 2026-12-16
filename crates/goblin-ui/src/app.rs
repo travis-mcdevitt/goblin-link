@@ -2145,7 +2145,12 @@ impl App {
             return;
         }
         let text = std::mem::take(&mut self.composer);
-        if self.send_text(&text, ui) {
+        let result = if let Some((key, epoch)) = &self.upgrade_draft {
+            self.data.send_update(&text, key, *epoch)
+        } else {
+            self.data.send_user(&text, self.card_seen.as_deref())
+        };
+        if self.finish_send(result, ui) {
             self.upgrade_draft = None;
         } else {
             self.composer = text; // keep what the user typed so they can retry
@@ -2154,7 +2159,12 @@ impl App {
 
     /// Sends `text` to the main chat; returns false (after a toast) when it could not be sent.
     fn send_text(&mut self, text: &str, ui: &mut Ui) -> bool {
-        match self.data.send_user(text, self.card_seen.as_deref()) {
+        let result = self.data.send_user(text, self.card_seen.as_deref());
+        self.finish_send(result, ui)
+    }
+
+    fn finish_send(&mut self, result: Result<(), String>, ui: &mut Ui) -> bool {
+        match result {
             Ok(()) => {
                 ui.mascot.set_state(goblin_ui_kit::MascotState::Thinking);
                 self.autoscroll_bottom(Screen::Chat.key());
@@ -4670,6 +4680,7 @@ mod clock_tests {
         use crate::data::{AgentKind, ProfileEntry};
         let labels = |paired, active, agent| -> Vec<&'static str> {
             profile_actions(&ProfileEntry {
+                pairing_ref: None,
                 name: "p".into(),
                 active,
                 paired,

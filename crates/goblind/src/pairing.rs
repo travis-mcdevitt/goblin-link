@@ -471,7 +471,7 @@ async fn open_window(
                             // Saved only if the session the credentials came through is
                             // still the current one.
                             Ok(pairing) if controller.may_commit(generation) => {
-                                profile.save_pairing(&pairing).map_err(|e| {
+                                profile.save_new_pairing(&pairing).map_err(|e| {
                                     log::warn!("could not save the pairing: {e}");
                                     "error_storage"
                                 })

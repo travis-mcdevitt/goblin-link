@@ -7,7 +7,8 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,10 @@ use crate::fsutil::{
 };
 use crate::{Layout, StoreError};
 
+// A profile list must not mint a handle between invalidating the old
+// recipient and saving its replacement.
+static UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const UPDATE_ID: &str = "update-id";
 const IDENTITY_FILE: &str = "identity.json";
 const PAIRING_FILE: &str = "pairing.json";
 const HERMES_FILE: &str = "hermes.json";
@@ -617,6 +622,42 @@ impl Profile {
         Ok(identity)
     }
 
+    /// A local, random handle for update offers. It follows a directory rename
+    /// and survives token refresh. Neither credentials nor account names enter IPC.
+    pub fn pairing_ref(&self) -> Option<String> {
+        let _guard = UPDATE_LOCK.lock().ok()?;
+        let kind = match self.hermes_pairing().ok()? {
+            Some(_) => "hermes",
+            None => {
+                self.pairing().ok()??;
+                "muse"
+            }
+        };
+        let path = self.dir.join(UPDATE_ID);
+        let mut bytes = [0u8; 16];
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.len() == 16 => {
+                fs::File::open(path).ok()?.read_exact(&mut bytes).ok()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::File::open("/dev/urandom")
+                    .ok()?
+                    .read_exact(&mut bytes)
+                    .ok()?;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .ok()?;
+                file.write_all(&bytes).ok()?;
+                file.sync_all().ok()?;
+            }
+            _ => return None,
+        }
+        Some(format!("{kind}-{:032x}", u128::from_be_bytes(bytes)))
+    }
+
     /// Loads and validates `pairing.json`; `Ok(None)` when absent.
     pub fn pairing(&self) -> Result<Option<Pairing>, StoreError> {
         let path = self.dir.join(PAIRING_FILE);
@@ -629,6 +670,14 @@ impl Profile {
     /// Saves the pairing record atomically with mode 0600.
     pub fn save_pairing(&self, pairing: &Pairing) -> Result<(), StoreError> {
         write_json_atomic(&self.dir.join(PAIRING_FILE), &pairing.to_value(), 0o600)
+    }
+
+    /// A newly provisioned pairing replaces the old recipient even when
+    /// the profile name and hardware identity are unchanged.
+    pub fn save_new_pairing(&self, pairing: &Pairing) -> Result<(), StoreError> {
+        let _guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        remove_file(&self.dir.join(UPDATE_ID))?;
+        self.save_pairing(pairing)
     }
 
     /// Replaces the token pair after a refresh, keeping every other field (like `service.py`).
@@ -650,7 +699,10 @@ impl Profile {
 
     /// Removes the pairing (unpair or revocation).
     pub fn delete_pairing(&self) -> Result<(), StoreError> {
-        remove_file(&self.dir.join(PAIRING_FILE))
+        let _guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        remove_file(&self.dir.join(PAIRING_FILE))?;
+        let _ = remove_file(&self.dir.join(UPDATE_ID));
+        Ok(())
     }
 
     /// Loads and validates `hermes.json`; `Ok(None)` when the profile is not paired with a
@@ -665,12 +717,16 @@ impl Profile {
 
     /// Saves the Hermes pairing atomically with mode 0600.
     pub fn save_hermes_pairing(&self, pairing: &HermesPairing) -> Result<(), StoreError> {
+        let _guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        remove_file(&self.dir.join(UPDATE_ID))?;
         write_json_atomic(&self.dir.join(HERMES_FILE), &pairing.to_value(), 0o600)
     }
 
     /// Removes the Hermes pairing, and the command list that Hermes sent.
     pub fn delete_hermes_pairing(&self) -> Result<(), StoreError> {
+        let _guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         remove_file(&self.dir.join(HERMES_FILE))?;
+        let _ = remove_file(&self.dir.join(UPDATE_ID));
         // The list is only what to show; a list that stays behind does not keep the profile
         // paired, and the next Hermes's own list replaces it as soon as it says hello.
         let _ = remove_file(&self.hermes_commands_file());

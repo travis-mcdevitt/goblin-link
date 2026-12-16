@@ -93,6 +93,9 @@ manual dev install. Our update screen follows Goblin Link's release order instea
 ## Update notes
 
 Edit `RELEASE-NOTES.txt` for a dev build. Use plain paragraphs up to 2048 bytes.
+Use the plain headings `Device`, `Muse` and `Hermes` on their own lines.
+Separate sections with a blank line. Device changes appear once. Each provider's
+section appears only for its paired profiles. Keep one paragraph per section.
 The dev stamp puts them under the generated tag in the build's copy of `pak.json`.
 Stable builds use the matching changelog entry already there. The UI embeds that entry.
 The Pak includes it as `WHATS-NEW.txt` with the tag. The publish job checks its digest
@@ -100,7 +103,11 @@ against the planned text and uses the file as the GitHub release notes.
 
 The launcher selects the existing data directory, including the older `musegadget`
 location. It keeps one tag in `last-update` outside the Pak. A fresh install records
-its version silently. Done or Ask Muse records the highest version seen. Rolling back
+its version silently. The first profile list after an update sets aside an
+offer for each existing pairing in `update-offers`. The random `update-id`
+in each profile follows renames and token refreshes. A later pairing does
+not inherit the offer. Dismissal or drafting consumes only that pairing's
+offer and records the highest version seen. Rolling back
 doesn't lower it. Versions through v0.1.1 left no marker. For those, only a pre-existing
 native UI log suggests a previous launch. We check its presence before opening it, never
 its contents. Removing the log can hide an upgrade. Retained data can make a reinstall

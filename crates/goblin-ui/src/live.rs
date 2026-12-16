@@ -185,10 +185,10 @@ pub struct LiveProvider {
     profile_error: Option<String>,
     profiles: Vec<crate::data::ProfileEntry>,
     // The displayed list can outlive a connection. A suggested message
-    // needs a paired status and an explicit Muse listing from this one.
+    // needs a paired status and an explicit provider listing from this one.
     draft_epoch: u64,
     paired_status: bool,
-    listed_muse: Option<String>,
+    listed_profile: Option<String>,
     /// The longest a voice note may be, as the daemon last said.
     note_cap_s: u32,
     pairing: Option<crate::data::PairingView>,
@@ -282,7 +282,7 @@ impl LiveProvider {
             profiles: Vec::new(),
             draft_epoch: 0,
             paired_status: false,
-            listed_muse: None,
+            listed_profile: None,
             note_cap_s: 60,
             pairing: None,
             pairing_hermes: false,
@@ -375,7 +375,7 @@ impl LiveProvider {
     fn invalidate_draft_target(&mut self) {
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
         self.paired_status = false;
-        self.listed_muse = None;
+        self.listed_profile = None;
     }
 
     fn drop_client(&mut self, why: &str) {
@@ -442,6 +442,51 @@ impl LiveProvider {
         } else {
             Err("Lost the Goblin Link service".into())
         }
+    }
+
+    fn send_chat(
+        &mut self,
+        text: &str,
+        request: Option<&str>,
+        expected_pairing: Option<String>,
+    ) -> Result<(), String> {
+        if self.client.is_none() {
+            return Err(self
+                .connect_error
+                .clone()
+                .unwrap_or_else(|| "Goblin Link service offline".into()));
+        }
+        self.local_seq += 1;
+        // The pills answered Muse's last reply; the daemon clears them too.
+        self.suggestions.clear();
+        let local_id = format!("local:{}", self.local_seq);
+        self.push_row(
+            local_id.clone(),
+            Turn {
+                from_user: true,
+                body: text.to_owned(),
+                status: TurnStatus::Sending,
+                media: Vec::new(),
+                at: 0,
+                reaction: None,
+            },
+        );
+        let sent = self.send(
+            ChatSendParams {
+                expected_pairing,
+                chat: self.active.clone(),
+                text: text.to_owned(),
+                request: request.map(str::to_owned),
+            },
+            Pending::Send(local_id.clone()),
+        );
+        if !sent {
+            if let Some(i) = self.row_index(&local_id) {
+                self.turns[i].status = TurnStatus::Failed;
+            }
+            return Err("Lost the Goblin Link service".into());
+        }
+        Ok(())
     }
 
     fn request_all(&mut self) {
@@ -629,7 +674,7 @@ impl LiveProvider {
                 }
             }
             Pending::Profiles => {
-                self.listed_muse = None;
+                self.listed_profile = None;
                 if let Ok(list) =
                     serde_json::from_value::<goblin_ipc::types::ProfileListResult>(value)
                 {
@@ -638,15 +683,16 @@ impl LiveProvider {
                         if ok
                             && active.next().is_none()
                             && p.paired
-                            && p.agent.as_deref() == Some("muse")
+                            && matches!(p.agent.as_deref(), Some("muse" | "hermes"))
                         {
-                            self.listed_muse = Some(p.name.clone());
+                            self.listed_profile = Some(p.name.clone());
                         }
                     }
                     self.profiles = list
                         .profiles
                         .into_iter()
                         .map(|p| crate::data::ProfileEntry {
+                            pairing_ref: p.pairing_ref,
                             active: p.name == list.active,
                             name: p.name,
                             paired: p.paired,
@@ -1542,8 +1588,8 @@ impl DataProvider for LiveProvider {
         self.profiles.clone()
     }
 
-    fn muse_draft_target(&self) -> Option<(&str, u64)> {
-        let name = self.listed_muse.as_deref()?;
+    fn update_target(&self) -> Option<(&str, u64)> {
+        let name = self.listed_profile.as_deref()?;
         if !self.paired_status
             || self.switching_profile
             || name.is_empty()
@@ -1562,7 +1608,12 @@ impl DataProvider for LiveProvider {
         {
             return None;
         }
-        Some((name, self.draft_epoch))
+        let key = self
+            .profiles
+            .iter()
+            .find(|p| p.active && p.name == name)?
+            .update_key()?;
+        Some((key, self.draft_epoch))
     }
 
     fn take_profile_error(&mut self) -> Option<String> {
@@ -1600,6 +1651,7 @@ impl DataProvider for LiveProvider {
         )?;
         // Shown at once; the daemon's list replaces it.
         self.profiles.push(crate::data::ProfileEntry {
+            pairing_ref: None,
             name: name.clone(),
             active: false,
             paired: false,
@@ -1833,42 +1885,14 @@ impl DataProvider for LiveProvider {
     }
 
     fn send_user(&mut self, text: &str, request: Option<&str>) -> Result<(), String> {
-        if self.client.is_none() {
-            return Err(self
-                .connect_error
-                .clone()
-                .unwrap_or_else(|| "Goblin Link service offline".into()));
+        self.send_chat(text, request, None)
+    }
+
+    fn send_update(&mut self, text: &str, key: &str, epoch: u64) -> Result<(), String> {
+        if self.update_target() != Some((key, epoch)) || self.active != MAIN_CHAT {
+            return Err("Profile changed".into());
         }
-        self.local_seq += 1;
-        // The pills answered Muse's last reply; the daemon clears them too.
-        self.suggestions.clear();
-        let local_id = format!("local:{}", self.local_seq);
-        self.push_row(
-            local_id.clone(),
-            Turn {
-                from_user: true,
-                body: text.to_owned(),
-                status: TurnStatus::Sending,
-                media: Vec::new(),
-                at: 0,
-                reaction: None,
-            },
-        );
-        let sent = self.send(
-            ChatSendParams {
-                chat: self.active.clone(),
-                text: text.to_owned(),
-                request: request.map(str::to_owned),
-            },
-            Pending::Send(local_id.clone()),
-        );
-        if !sent {
-            if let Some(i) = self.row_index(&local_id) {
-                self.turns[i].status = TurnStatus::Failed;
-            }
-            return Err("Lost the Goblin Link service".into());
-        }
-        Ok(())
+        self.send_chat(text, None, Some(key.into()))
     }
 
     fn pump(&mut self, now_ms: u64) -> bool {
@@ -2203,41 +2227,43 @@ mod tests {
             p.on_response(Response::success(
                 2,
                 serde_json::json!({
-                    "active":name, "profiles":[{"name":name,"agent":agent,
+                    "active":name, "profiles":[{"name":name,"agent":agent, "pairing_ref": format!("{agent}-{:032x}",1),
                         "paired":true, "has_sdk_token":false}]
                 }),
             ));
         };
         list(&mut p, "one", "muse");
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         status(&mut p, "one", true);
-        let (_, first) = p.muse_draft_target().unwrap();
+        let (_, first) = p.update_target().unwrap();
         p.pending.insert(2, Pending::Profiles);
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         p.on_response(Response::success(2, serde_json::json!({})));
-        assert!(p.muse_draft_target().is_none());
-        for (name, agent) in [("two", "muse"), ("one", "hermes"), ("one", "unknown")] {
+        assert!(p.update_target().is_none());
+        for (name, agent) in [("two", "muse"), ("one", "unknown")] {
             list(&mut p, name, agent);
-            assert!(p.muse_draft_target().is_none());
+            assert!(p.update_target().is_none());
         }
         list(&mut p, "one", "muse");
         status(&mut p, "one", false);
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         p.drop_client("synthetic reconnect");
         status(&mut p, "one", true);
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         list(&mut p, "one", "muse");
-        assert_ne!(p.muse_draft_target().unwrap().1, first);
+        assert_ne!(p.update_target().unwrap().1, first);
         status(&mut p, "two", true);
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         list(&mut p, "two", "muse");
-        assert_eq!(p.muse_draft_target().unwrap().0, "two");
+        assert!(p.update_target().unwrap().0.starts_with("muse-"));
+        list(&mut p, "two", "hermes");
+        assert!(p.update_target().unwrap().0.starts_with("hermes-"));
         p.on_event(Event::ProfileChanged(
             goblin_ipc::types::ProfileChangedEvent {
                 profile: "three".into(),
             },
         ));
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
     }
 
     #[test]

@@ -102,6 +102,9 @@ pub struct DaemonState {
     settings: Mutex<SettingsStore>,
     consent: Mutex<ConsentStore>,
     active_name: RwLock<String>,
+    // A replacement pairing can reach disk before the old session stops.
+    // Only a new daemon may send an update draft to the replacement.
+    startup_pairing: Option<String>,
     /// The kind of agent the served profile is paired with (`summary().agent`), kept here so
     /// the lights and the status do not read the card at every update. See `pairing_changed`.
     agent_kind: RwLock<Option<&'static str>>,
@@ -1249,6 +1252,7 @@ pub fn build_state(
         version,
         started: Instant::now(),
         bus,
+        startup_pairing: profiles.profile(&active).ok().and_then(|p| p.pairing_ref()),
         profiles,
         platform,
         settings: Mutex::new(settings),
@@ -2098,7 +2102,9 @@ impl DaemonState {
             // A new turn, always: an answer to a card is not the answer to a question
             // Hermes may be waiting on in the chat.
             let payload = Payload::Text(text.clone());
-            let sent = state.send_turn(&chat, payload, shown.clone(), None).await;
+            let sent = state
+                .send_turn(&chat, payload, shown.clone(), None, None)
+                .await;
             let Err(e) = sent else {
                 return;
             };
@@ -2635,7 +2641,7 @@ impl DaemonState {
         if let Some(answered) = shown.and_then(|shown| self.answer_in_words(chat, text, shown)) {
             return Ok(answered);
         }
-        self.send_turn(chat, Payload::Text(text.to_owned()), None, None)
+        self.send_turn(chat, Payload::Text(text.to_owned()), None, None, None)
             .await
     }
 
@@ -2721,7 +2727,7 @@ impl DaemonState {
         let answers = request.and_then(|shown| self.question_shown(chat, shown));
         let answers = answers.map(|(id, _)| id);
         let payload = Payload::Voice { wav, secs };
-        self.send_turn(chat, payload, None, answers.as_deref())
+        self.send_turn(chat, payload, None, answers.as_deref(), None)
             .await
     }
 
@@ -2734,11 +2740,11 @@ impl DaemonState {
         payload: Payload,
         shown: Option<String>,
         answers: Option<&str>,
+        expected_pairing: Option<&str>,
     ) -> Result<ChatSendResult, IpcError> {
         validate_chat_id(chat)
             .map_err(|_| IpcError::new(ErrorCode::BadRequest, "invalid chat id"))?;
-        // Suggestions answer Muse's last reply; a new message makes them stale.
-        self.set_suggestions(chat, Vec::new());
+
         let text = match &payload {
             Payload::Text(t) => t.clone(),
             Payload::Voice { secs, .. } => format!("Voice note · {secs} s"),
@@ -2749,6 +2755,33 @@ impl DaemonState {
         let link = self
             .link()
             .ok_or_else(|| IpcError::new(ErrorCode::NotConnected, "Not connected"))?;
+        // Pin the link before checking the recipient. Never redirect an edited
+        // update question to a replacement link or a pending approval.
+        if let Some(expected) = expected_pairing {
+            let prefix = match &link {
+                Link::Hermes(_) => "hermes-",
+                Link::Muse(_) => "muse-",
+            };
+            if self.startup_pairing.as_deref() != Some(expected)
+                || !expected.starts_with(prefix)
+                || self.pair.lock().unwrap().is_some()
+                || self.switch_pending()
+                || self
+                    .profiles
+                    .profile(&self.active())
+                    .ok()
+                    .and_then(|p| p.pairing_ref())
+                    .as_deref()
+                    != Some(expected)
+                || self.requests_list().items.iter().any(|r| r.chat == chat)
+            {
+                return Err(IpcError::new(
+                    ErrorCode::BadRequest,
+                    "Update recipient changed or request pending",
+                ));
+            }
+        }
+        self.set_suggestions(chat, Vec::new());
         let crate::backend::Sent {
             message_id: user_mid,
             mut turn,
@@ -3980,6 +4013,9 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
                 .map_err(store_err)?
                 .into_iter()
                 .map(|p| ProfileInfo {
+                    pairing_ref: p
+                        .agent
+                        .and_then(|_| state.profiles.profile(&p.name).ok()?.pairing_ref()),
                     name: p.name,
                     paired: p.agent.is_some(),
                     has_sdk_token: p.has_sdk_token,
@@ -4421,6 +4457,16 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
             })
         }
         Method::ChatSend(p) => {
+            if let Some(expected) = p.expected_pairing {
+                if p.chat != "main" || p.request.is_some() || p.text.trim().is_empty() {
+                    return Err(IpcError::new(ErrorCode::BadRequest, "Invalid update draft"));
+                }
+                return reply(
+                    &state
+                        .send_turn(&p.chat, Payload::Text(p.text), None, None, Some(&expected))
+                        .await?,
+                );
+            }
             let result = state
                 .chat_send(&p.chat, &p.text, p.request.as_deref())
                 .await?;

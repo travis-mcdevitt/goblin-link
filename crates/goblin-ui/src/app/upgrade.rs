@@ -1,5 +1,5 @@
-//! The launcher selects the same data directory as the daemon. No profile
-//! or pairing files are needed to remember the last update the owner saw.
+//! Device notes appear once. Only pairings present on the first launch
+//! of an update get offers. The UI never opens profiles or credentials.
 use super::*;
 #[cfg(test)]
 use crate::data::AgentKind;
@@ -53,9 +53,16 @@ fn remember(path: &Path, tag: &str) -> io::Result<()> {
     result
 }
 
-fn pending(path: &Path, tag: &str, prior_ui: bool) -> io::Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    Updated,
+    Resume,
+    Quiet,
+}
+
+fn launch_state(path: &Path, tag: &str, prior_ui: bool) -> io::Result<Launch> {
     let Some(current) = version(tag) else {
-        return Ok(false);
+        return Ok(Launch::Quiet);
     };
     let file = OpenOptions::new()
         .read(true)
@@ -64,43 +71,116 @@ fn pending(path: &Path, tag: &str, prior_ui: bool) -> io::Result<bool> {
     match file {
         Ok(file) => {
             if !file.metadata()?.is_file() {
-                return Ok(false);
+                return Ok(Launch::Quiet);
             }
             let mut value = String::new();
             file.take(65).read_to_string(&mut value)?;
             if value.len() <= 64 {
                 if let Some(previous) = version(value.trim_end()) {
-                    // Never lower the marker on a rollback.
-                    return Ok(current > previous);
+                    return Ok(match current.cmp(&previous) {
+                        std::cmp::Ordering::Greater => Launch::Updated,
+                        std::cmp::Ordering::Equal => Launch::Resume,
+                        std::cmp::Ordering::Less => Launch::Quiet,
+                    });
                 }
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if prior_ui && version(LAST_UNMARKED).is_some_and(|v| current > v) {
-                return Ok(true);
+                return Ok(Launch::Updated);
             }
         }
         Err(e) => return Err(e),
     }
     remember(path, tag)?;
-    Ok(false)
+    Ok(Launch::Quiet)
+}
+
+const OFFERS: &str = "update-offers";
+
+/// Snapshot the pairings on the first launch of this version. Only random
+/// references are stored here. A later pairing has no update to catch up on.
+struct Offers {
+    device: bool,
+    remaining: Vec<String>,
+}
+
+impl Offers {
+    fn save(&self, path: &Path) -> io::Result<()> {
+        let mut lines = vec![TAG];
+        if self.device {
+            lines.push("device");
+        }
+        lines.extend(self.remaining.iter().map(String::as_str));
+        remember(path, &lines.join("\n"))
+    }
+
+    fn load(path: &Path, new_update: bool) -> io::Result<Option<Self>> {
+        let mut text = String::new();
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) if file.metadata()?.is_file() => {
+                file.take(65537).read_to_string(&mut text)?;
+                if text.len() > 65536 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+        let mut lines = text.lines();
+        if let Some(tag) = lines.next() {
+            if tag == TAG {
+                return Ok(Some(Self {
+                    device: lines.clone().any(|v| v == "device"),
+                    remaining: lines.filter(|v| *v != "device").map(String::from).collect(),
+                }));
+            }
+            if version(tag).is_none() || version(tag) > version(TAG) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        if new_update {
+            Ok(None)
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
 }
 
 pub(super) struct Notice {
     path: PathBuf,
+    facts: String,
+    offers: Option<Offers>,
+    shown: Option<(String, u64)>,
     body: String,
     offset: f32,
     limit: f32,
 }
 
+// Release text uses plain headings. Never infer a provider from words in prose.
+fn section<'a>(facts: &'a str, heading: &str) -> Option<&'a str> {
+    facts.split("\n\n").find_map(|part| {
+        let (name, text) = part.split_once('\n')?;
+        (name == heading && !text.trim().is_empty()).then_some(text.trim())
+    })
+}
+
+impl Notice {
+    fn matches(&self, target: Option<(&str, u64)>) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|(key, epoch)| target == Some((key.as_str(), *epoch)))
+    }
+}
+
 impl App {
-    /// Called only by the live NextUI launcher. Use the compiled copy of
-    /// the tagged entry, never text edited on the card, for a chat draft.
+    /// Read only the tag and the changelog compiled into this UI.
     pub fn check_upgrade(&mut self, data: &Path, prior_ui: bool) {
-        let path = data.join(MARKER);
-        if !pending(&path, TAG, prior_ui).unwrap_or(false) {
-            return;
-        }
         let Ok(pak) =
             serde_json::from_str::<serde_json::Value>(include_str!("../../../../pak.json"))
         else {
@@ -112,9 +192,25 @@ impl App {
         if pak["version"] != TAG || body.trim().is_empty() || body.len() > 2048 {
             return;
         }
+        self.prepare_upgrade(data, prior_ui, body);
+    }
+
+    fn prepare_upgrade(&mut self, data: &Path, prior_ui: bool, body: &str) {
+        let path = data.join(MARKER);
+        let new_update = match launch_state(&path, TAG, prior_ui) {
+            Ok(Launch::Updated) => true,
+            Ok(Launch::Resume) => false,
+            _ => return,
+        };
+        let Ok(offers) = Offers::load(&data.join(OFFERS), new_update) else {
+            return;
+        };
         self.upgrade = Some(Notice {
             path,
-            body: body.trim().to_owned(),
+            facts: body.trim().to_owned(),
+            offers,
+            shown: None,
+            body: String::new(),
             offset: 0.,
             limit: 0.,
         });
@@ -128,34 +224,108 @@ impl App {
             && self.data.active_chat() == MAIN_CHAT
             && self.talk_button.is_none()
             && !self.keyboard_open
+            && self.composer.is_empty()
             && self.data.call().is_none()
             && self.waiting_request().is_none()
             && !self.request_just_left();
-        if matches!(self.overlay, Overlay::Upgrade) && !clear {
-            self.overlay = Overlay::None;
-            return true;
+        let Some(notes) = &mut self.upgrade else {
+            return false;
+        };
+        if notes.offers.is_none() {
+            let profiles = self.data.profiles();
+            if !profiles.iter().any(|p| p.active)
+                || profiles
+                    .iter()
+                    .any(|p| p.paired && p.update_key().is_none())
+            {
+                return false;
+            }
+            let remaining: Vec<_> = profiles
+                .iter()
+                .filter_map(|p| p.update_key().map(String::from))
+                .collect();
+            let offers = Offers {
+                device: true,
+                remaining,
+            };
+            if offers.remaining.len() > 1024
+                || offers.save(&notes.path.with_file_name(OFFERS)).is_err()
+            {
+                self.upgrade = None;
+                return false;
+            }
+            if offers.remaining.is_empty() {
+                let _ = remember(&notes.path, TAG);
+            }
+            notes.offers = Some(offers);
         }
-        if clear && self.welcomed && matches!(self.overlay, Overlay::None) && self.toast.is_none() {
-            self.overlay = Overlay::Upgrade;
-            return true;
+        let target = self.data.update_target();
+        if matches!(self.overlay, Overlay::Upgrade) {
+            if !clear || !notes.matches(target) {
+                notes.shown = None;
+                self.overlay = Overlay::None;
+                return true;
+            }
+            return false;
         }
-        false
+        if !clear
+            || !self.welcomed
+            || !matches!(self.overlay, Overlay::None)
+            || self.toast.is_some()
+        {
+            return false;
+        }
+        let Some((key, epoch)) = target else {
+            return false;
+        };
+        let Some(offers) = &notes.offers else {
+            return false;
+        };
+        if !offers.remaining.iter().any(|k| k == key) {
+            return false;
+        }
+        let Some(kind) = self.data.agent_kind() else {
+            return false;
+        };
+        let device = section(&notes.facts, "Device").filter(|_| offers.device);
+        let specific = section(&notes.facts, kind.label());
+        // Older unsectioned releases have only a device notice.
+        let legacy = (!notes.facts.starts_with("Device\n")
+            && !notes.facts.starts_with("Hermes\n")
+            && !notes.facts.starts_with("Muse\n")
+            && offers.device)
+            .then_some(notes.facts.as_str());
+        notes.body = [device, legacy, specific]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if notes.body.is_empty() {
+            return false;
+        }
+        notes.shown = Some((key.to_owned(), epoch));
+        notes.offset = 0.;
+        notes.limit = 0.;
+        self.overlay = Overlay::Upgrade;
+        true
     }
 
-    fn can_ask_muse(&self) -> bool {
+    fn can_ask(&self) -> bool {
         self.composer.is_empty()
             && self.data.active_chat() == MAIN_CHAT
             && self.waiting_request().is_none()
-            && self.data.muse_draft_target().is_some()
+            && self
+                .upgrade
+                .as_ref()
+                .is_some_and(|n| n.matches(self.data.update_target()))
     }
-
     // Both Start shortcuts pass here. Also clear the draft before drawing
     // another profile, even if a rename has temporarily borrowed the keyboard.
     pub(super) fn discard_stale_upgrade_draft(&mut self) -> bool {
-        let Some((name, epoch)) = &self.upgrade_draft else {
+        let Some((key, epoch)) = &self.upgrade_draft else {
             return false;
         };
-        if self.data.muse_draft_target() == Some((name.as_str(), *epoch)) {
+        if self.data.update_target() == Some((key.as_str(), *epoch)) {
             return false;
         }
         self.upgrade_draft = None;
@@ -169,23 +339,49 @@ impl App {
     }
 
     pub(super) fn handle_upgrade(&mut self, ev: InputEvent) {
-        let ask = ev.just_pressed(Button::A) && self.can_ask_muse();
+        if !self.can_ask() || self.data.call().is_some() || self.request_just_left() {
+            return;
+        }
+        let ask = ev.just_pressed(Button::A);
         if ask || ev.just_pressed(Button::B) {
-            if let Some(notes) = self.upgrade.take() {
-                if let Some((name, epoch)) = self.data.muse_draft_target().filter(|_| ask) {
-                    self.upgrade_draft = Some((name.to_owned(), epoch));
-                    // The keyboard shows the end of one line. Keep the
-                    // question visible where the owner can edit it.
-                    let changes = notes.body.split_whitespace().collect::<Vec<_>>().join(" ");
-                    self.composer = format!(
-                        "I updated to Goblin Link {TAG}. {changes} What should I try first?"
-                    );
-                    self.kb = KeyboardState::default();
-                    self.keyboard_open = true;
-                }
-                if remember(&notes.path, TAG).is_err() {
-                    eprintln!("Could not save the update marker");
-                }
+            let Some(notes) = &mut self.upgrade else {
+                return;
+            };
+            let Some((key, epoch)) = notes.shown.take() else {
+                return;
+            };
+            let Some(offers) = &mut notes.offers else {
+                return;
+            };
+            offers.remaining.retain(|k| k != &key);
+            offers.device = false;
+            if offers
+                .save(&notes.path.with_file_name(OFFERS))
+                .and_then(|_| remember(&notes.path, TAG))
+                .is_err()
+            {
+                eprintln!("Could not save the update marker");
+            }
+            if ask {
+                self.upgrade_draft = Some((key, epoch));
+                let name: String = self
+                    .data
+                    .agent_name()
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || " -_".contains(*c))
+                    .take(32)
+                    .collect();
+                let greeting = if name.trim().is_empty() || name == "Goblin Link" {
+                    String::new()
+                } else {
+                    format!("Hi {}, ", name.trim())
+                };
+                let changes = notes.body.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.composer = format!(
+                    "{greeting}I updated to Goblin Link {TAG}. {changes} What should I try first?"
+                );
+                self.kb = KeyboardState::default();
+                self.keyboard_open = true;
             }
             self.overlay = Overlay::None;
         } else if let Some(notes) = &mut self.upgrade {
@@ -199,7 +395,7 @@ impl App {
     }
 
     pub(super) fn draw_upgrade(&mut self, p: &mut Painter, bounds: Rect) {
-        let ask = self.can_ask_muse();
+        let ask = self.can_ask();
         let Some(notes) = &mut self.upgrade else {
             return;
         };
@@ -211,7 +407,7 @@ impl App {
         let top = pad + m.title * 1.6;
         let h = (bounds.h - top - m.hintbar - pad).max(1.);
         p.line(
-            &format!("What’s new in {TAG}"),
+            &format!("What’s new in {TAG} · {}", self.data.agent_name()),
             TextRole::Title,
             x,
             pad,
@@ -234,7 +430,7 @@ impl App {
         p.canvas.set_clip(clip);
         let mut hints = Hints::new();
         if ask {
-            hints = hints.add(Button::A, "Ask Muse");
+            hints = hints.add(Button::A, "Draft question");
         }
         hints = hints.add(Button::B, "Done");
         if notes.limit > 0. {
@@ -263,19 +459,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(MARKER);
         let first = "v0.1.1-dev.1";
-        assert!(!pending(&path, first, false).unwrap());
-        assert!(!pending(&path, first, true).unwrap());
+        assert_eq!(launch_state(&path, first, false).unwrap(), Launch::Quiet);
+        assert_eq!(launch_state(&path, first, true).unwrap(), Launch::Resume);
         fs::remove_file(&path).unwrap();
-        assert!(pending(&path, first, true).unwrap());
+        assert_eq!(launch_state(&path, first, true).unwrap(), Launch::Updated);
         // Quitting without dismissing must not count as a dismissal.
-        assert!(pending(&path, first, true).unwrap());
+        assert_eq!(launch_state(&path, first, true).unwrap(), Launch::Updated);
         remember(&path, first).unwrap();
         for tag in ["v0.1.1-dev.2", "v0.1.1-dev.10", "v0.1.2"] {
-            assert!(pending(&path, tag, false).unwrap());
+            assert_eq!(launch_state(&path, tag, false).unwrap(), Launch::Updated);
             remember(&path, tag).unwrap();
-            assert!(!pending(&path, tag, true).unwrap());
-            assert!(!pending(&path, first, true).unwrap());
-            assert!(!pending(&path, tag, true).unwrap());
+            assert_eq!(launch_state(&path, tag, true).unwrap(), Launch::Resume);
+            assert_eq!(launch_state(&path, first, true).unwrap(), Launch::Quiet);
+            assert_eq!(launch_state(&path, tag, true).unwrap(), Launch::Resume);
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), "v0.1.2\n");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -293,24 +489,31 @@ mod tests {
             &"x".repeat(5000),
         ] {
             fs::write(&path, invalid).unwrap();
-            assert!(!pending(&path, "v0.1.2", true).unwrap());
+            assert_eq!(launch_state(&path, "v0.1.2", true).unwrap(), Launch::Quiet);
         }
         fs::remove_file(&path).unwrap();
         let other = dir.path().join("other");
         fs::write(&other, "v0.1.0").unwrap();
         std::os::unix::fs::symlink(&other, &path).unwrap();
-        assert!(pending(&path, TAG, true).is_err());
+        assert!(launch_state(&path, TAG, true).is_err());
         assert_eq!(fs::read_to_string(other).unwrap(), "v0.1.0");
     }
 
     fn launch(data: &Path, agent: Option<AgentKind>, draft: &str) -> (App, Ui) {
         let mut mock = MockProvider::new();
+        mock.name = "Pip".into();
         mock.profiles[0].agent = agent;
+        mock.profiles[0].pairing_ref =
+            agent.map(|kind| format!("{}-{:032x}", kind.label().to_lowercase(), 1));
         mock.profiles[0].paired = agent.is_some();
         let mut app = App::with_provider(Theme::new(Mode::Light, 1.), Box::new(mock));
         let mut ui = Ui::new().unwrap();
         app.composer = draft.into();
-        app.check_upgrade(data, true);
+        app.prepare_upgrade(
+            data,
+            true,
+            "Device\nAfter an update\n\nMuse\nTry video\n\nHermes\nPress Y",
+        );
         app.tick(&mut ui, 100);
         (app, ui)
     }
@@ -354,25 +557,107 @@ mod tests {
     }
 
     #[test]
-    fn no_replacement_draft_no_hermes_prompt_and_pairing_comes_first() {
+    fn rollback_cannot_resume_an_old_unfinished_offer() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(MARKER);
-        for (agent, draft) in [(AgentKind::Muse, "my draft"), (AgentKind::Hermes, "")] {
-            remember(&path, "v0.0.1").unwrap();
-            let (mut app, mut ui) = launch(dir.path(), Some(agent), draft);
-            let count = app.data.main_chat().len();
-            assert!(!app.can_ask_muse());
-            tap(&mut app, &mut ui, Button::A);
-            assert!(matches!(app.overlay, Overlay::Upgrade));
-            tap(&mut app, &mut ui, Button::B);
-            assert_eq!(app.composer, draft);
-            assert!(!app.keyboard_open);
-            assert_eq!(app.data.main_chat().len(), count);
-            assert_eq!(fs::read_to_string(&path).unwrap().trim(), TAG);
-        }
-        remember(&path, "v0.0.1").unwrap();
+        remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+        let (app, _) = launch(dir.path(), Some(AgentKind::Muse), "");
+        assert!(matches!(app.overlay, Overlay::Upgrade));
+        remember(&dir.path().join(MARKER), "v99.0.0").unwrap();
+        let (app, _) = launch(dir.path(), Some(AgentKind::Muse), "");
+        assert!(app.upgrade.is_none());
+    }
+
+    #[test]
+    fn ordinary_drafts_and_unpaired_profiles_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+        let (app, _) = launch(dir.path(), Some(AgentKind::Muse), "my draft");
+        assert!(!app.can_ask());
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.composer, "my draft");
         let (app, _) = launch(dir.path(), None, "");
         assert!(matches!(app.overlay, Overlay::Welcome));
+    }
+
+    #[test]
+    fn separate_pairings_share_only_the_device_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+        let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Hermes), "");
+        let body = &app.upgrade.as_ref().unwrap().body;
+        assert!(body.contains("After an update") && body.contains("Press Y"));
+        assert!(!body.contains("video") && !body.contains("Muse"));
+        tap(&mut app, &mut ui, Button::B);
+        app.data.rename_profile("personal", "renamed").unwrap();
+        app.tick(&mut ui, 200);
+        assert!(matches!(app.overlay, Overlay::None));
+        app.data.switch_profile("work").unwrap();
+        app.tick(&mut ui, 300);
+        assert!(matches!(app.overlay, Overlay::Upgrade));
+        let body = &app.upgrade.as_ref().unwrap().body;
+        assert!(
+            body.contains("video")
+                && !body.contains("Press Y")
+                && !body.contains("After an update")
+        );
+        tap(&mut app, &mut ui, Button::A);
+        assert!(!app.composer.contains("Hermes"));
+        assert!(app.composer.starts_with("Hi Pip, "));
+        let (app, _) = launch(dir.path(), Some(AgentKind::Hermes), "");
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn same_provider_survives_relaunch_switch_and_rename_without_repeating() {
+        let dir = tempfile::tempdir().unwrap();
+        remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+        let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Muse), "");
+        tap(&mut app, &mut ui, Button::B);
+        let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Muse), "");
+        app.data.rename_profile("work", "elsewhere").unwrap();
+        app.data.switch_profile("elsewhere").unwrap();
+        app.tick(&mut ui, 300);
+        assert!(matches!(app.overlay, Overlay::Upgrade));
+        tap(&mut app, &mut ui, Button::B);
+        for (i, name) in ["personal", "elsewhere"].iter().enumerate() {
+            app.data.switch_profile(name).unwrap();
+            app.tick(&mut ui, 400 + i as u64);
+            assert!(matches!(app.overlay, Overlay::None));
+        }
+        let state = fs::read_to_string(dir.path().join(OFFERS)).unwrap();
+        assert_eq!(state.trim(), TAG);
+    }
+
+    #[test]
+    fn fresh_installs_and_later_pairings_get_no_catch_up() {
+        for fresh in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if !fresh {
+                remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+                let (app, _) = launch(dir.path(), None, "");
+                assert!(matches!(app.overlay, Overlay::Welcome));
+            } else {
+                let mut app =
+                    App::with_provider(Theme::new(Mode::Light, 1.), Box::new(MockProvider::new()));
+                app.check_upgrade(dir.path(), false);
+                assert!(app.upgrade.is_none());
+            }
+            let (app, _) = launch(dir.path(), Some(AgentKind::Muse), "");
+            assert!(matches!(app.overlay, Overlay::None));
+        }
+    }
+
+    #[test]
+    fn hermes_question_is_explicit_and_never_includes_muse_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+        let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Hermes), "");
+        let count = app.data.main_chat().len();
+        tap(&mut app, &mut ui, Button::A);
+        assert_eq!(app.data.main_chat().len(), count);
+        assert!(app.composer.contains("Press Y") && !app.composer.contains("video"));
+        tap(&mut app, &mut ui, Button::Start);
+        assert_eq!(app.data.main_chat().len(), count + 1);
     }
 
     #[test]
@@ -383,6 +668,8 @@ mod tests {
                 remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
                 let mut mock = MockProvider::new();
                 mock.profiles[1].agent = Some(agent);
+                mock.profiles[1].pairing_ref =
+                    Some(format!("{}-{:032x}", agent.label().to_lowercase(), 2));
                 let mut app = App::with_provider(Theme::new(Mode::Light, 1.), Box::new(mock));
                 let mut ui = Ui::new().unwrap();
                 app.check_upgrade(dir.path(), true);
@@ -426,6 +713,23 @@ mod tests {
             tap(&mut app, &mut ui, Button::B);
             assert_eq!(app.composer, if ordinary { "my draft" } else { "" });
         }
+    }
+
+    #[test]
+    fn pending_question_cannot_consume_the_edited_update() {
+        let dir = tempfile::tempdir().unwrap();
+        remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+        let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Hermes), "");
+        tap(&mut app, &mut ui, Button::A);
+        app.composer.push_str(" Edited.");
+        let draft = app.composer.clone();
+        app.data.set_demo_scenario("request");
+        app.tick(&mut ui, 200);
+        let count = app.data.main_chat().len();
+        tap(&mut app, &mut ui, Button::Start);
+        assert_eq!(app.composer, draft);
+        assert!(app.data.demo_answers().is_empty());
+        assert_eq!(app.data.main_chat().len(), count);
     }
 
     #[test]
