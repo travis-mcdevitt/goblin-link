@@ -126,6 +126,50 @@ fn capture_keeps_unsent_halves_in_order_and_bounds_delay() {
 }
 
 #[test]
+fn continuous_quiet_playout_does_not_extend_the_echo_gate() {
+    let mut audio = Audio::default();
+    let start = Instant::now();
+    // Keep the two-frame playout reserve full. Use a synthetic voiced
+    // waveform, then uninterrupted nonzero packets with occasional peaks.
+    let voice = (0..480)
+        .map(|i| ((i as f32 * 0.06).sin() * 5000.) as i16)
+        .collect::<Vec<_>>();
+    let quiet = |i| match i % 3 {
+        0 => vec![45; 480],
+        1 => vec![300; 480], // exactly at the RMS threshold
+        _ => {
+            let mut noise = vec![100; 480];
+            noise[100] = -5000; // a peak alone is not audible speech
+            noise
+        }
+    };
+    for i in 0..2 {
+        audio.push(quiet(i), start);
+    }
+    for i in 0..120 {
+        let now = start + i * TICK;
+        let incoming = if (8..18).contains(&i) || i == 78 {
+            voice.clone()
+        } else {
+            quiet(i)
+        };
+        audio.push(incoming, now);
+        let played = audio.next(now);
+        assert_eq!(played.len(), 960);
+        // Speech reaches the speaker two ticks after arrival. Each final
+        // voiced frame covers its own 20 ms plus the 300 ms echo tail.
+        let voiced = (10..20).contains(&i) || i == 80;
+        assert_eq!(pcm_rms(&played) > AUDIBLE_RMS, voiced);
+        let gated = (10..35).contains(&i) || (80..96).contains(&i);
+        assert_eq!(audio.speaking(now), gated, "tick {i}");
+        if i == 19 || i == 80 {
+            assert!(audio.speaking(now + Duration::from_millis(319)));
+            assert!(!audio.speaking(now + Duration::from_millis(320)));
+        }
+    }
+}
+
+#[test]
 fn silence_barge_and_playout_are_bounded() {
     let mut audio = Audio::default();
     let now = Instant::now();

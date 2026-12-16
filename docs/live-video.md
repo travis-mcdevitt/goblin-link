@@ -117,6 +117,27 @@ seconds after warm-up. These are separate measurements. They do not establish
 end-to-end latency, audio driver underruns, firmware compatibility, sustained
 display rate or power use on a handheld.
 
+## Microphone diagnostics
+
+Only playback above RMS 300 extends echo suppression. The last such frame
+covers 20 ms of sound and a 300 ms tail. Continuous quieter packets do not
+renew the deadline. On reopening, the pump discards the transition batch
+and accepts fresh reads from the next tick. Mute still takes precedence.
+
+The daemon writes one local `RTC mic` summary at info level when the
+direct media pump stops, including on local hang-up. It contains counts
+only, without samples, measured levels, identifiers or a turn timeline.
+
+* `reads` counts 40 ms blocks taken from the recorder channel. `sent`
+  counts successful 20 ms audio sends, including silence.
+* `muted` and `echo` count sends during each condition and may overlap.
+  `echo_ends` counts exits from echo suppression, including interruption.
+  `starved` counts sends with an open gate and no queued capture samples.
+* `signal` counts sends that met the existing microphone activity check.
+  `signal_after_echo` counts those after the first exit from suppression.
+  Activity can include background noise. A successful send does not
+  establish receipt, speech recognition or a completed provider turn.
+
 ## Native call simulation
 
 Run `tools/test-live-call.sh` after staging FFmpeg and SDL as above. It
@@ -134,10 +155,11 @@ at 20 ms intervals and sends a moving 448 × 768 H.264 pattern at 25 fps.
 Each reply requires speech followed by 200 ms of quiet. The test verifies
 all three replies at the speaker sink. After the first reply, capture pauses
 for 720 ms without closing. Two follow-up phrases then arrive in bursts of
-three 40 ms recorder blocks. A separate test closes the recorder while the
-peer is still up and checks that the call ends with exactly one cleanup.
-The test checks that all 36 packets of each phrase survive, that speaker
-echo is suppressed and that quiet incoming audio lets capture resume.
+three 40 ms recorder blocks. The second starts with the first fresh burst
+after the echo gate releases. The test checks all 36 packets of each phrase,
+including while near-silent incoming packets continue. Separate tests
+cover the precise gate deadline and closing the recorder with the peer
+still up, which must end the call with exactly one cleanup.
 The peer pauses pictures for five seconds and resumes with an IDR. The
 test checks muted silence, resumed microphone input, speaker progress during
 the gap, loss and recovery of the live state, interruption, hang-up, cleanup

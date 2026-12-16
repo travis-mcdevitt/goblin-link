@@ -297,6 +297,30 @@ impl Duplex for Media {
     }
 }
 
+// One local summary even when hang-up cancels the pump mid-await. Keep
+// only counters, never samples, levels, identifiers or a timeline.
+#[derive(Default)]
+struct MicStats {
+    reads: u64,
+    sent: u64,
+    muted: u64,
+    echo: u64,
+    echo_ends: u64,
+    starved: u64,
+    signal: u64,
+    signal_after_echo: u64,
+}
+
+impl Drop for MicStats {
+    fn drop(&mut self) {
+        log::info!(
+            "RTC mic reads={} sent={} muted={} echo={} echo_ends={} starved={} signal={} signal_after_echo={}",
+            self.reads, self.sent, self.muted, self.echo, self.echo_ends, self.starved,
+            self.signal, self.signal_after_echo
+        );
+    }
+}
+
 async fn pump(
     mut media: impl Duplex,
     mut relay: Relay,
@@ -315,6 +339,7 @@ async fn pump(
     let mut audio = Audio::default();
     let mut interrupt = 0;
     let mut was_speaking = false;
+    let mut stats = MicStats::default();
     let mut last_picture = start;
     loop {
         let packet = tokio::select! {
@@ -352,6 +377,7 @@ async fn pump(
         }
         for _ in 0..CAPTURE_BLOCKS {
             let Ok(bytes) = mic.try_recv() else { break };
+            stats.reads += 1;
             queue_capture(&mut input, &bytes);
         }
         if mic.is_closed() {
@@ -366,14 +392,23 @@ async fn pump(
         // tail may still contain private speech or playback. Drain them
         // as silence. Only fresh capture can start the next turn.
         let gated = controls.muted || changed || speaking || was_speaking;
+        let starved = !gated && input.is_empty();
         let samples = mic_frame(&mut input, gated);
-        was_speaking = speaking;
-        if speaking || samples.iter().any(|s| s.unsigned_abs() > 1000) {
+        let signal = !gated && samples.iter().any(|s| s.unsigned_abs() > 1000);
+        if speaking || signal {
             active = now;
         }
         if media.send(&samples, valid).await.is_none() {
             return "Media disconnected".into();
         }
+        stats.sent += 1;
+        stats.muted += u64::from(controls.muted);
+        stats.echo += u64::from(speaking);
+        stats.echo_ends += u64::from(was_speaking && !speaking);
+        stats.starved += u64::from(starved);
+        stats.signal += u64::from(signal);
+        stats.signal_after_echo += u64::from(signal && stats.echo_ends > 0);
+        was_speaking = speaking;
         let stale = last_picture.elapsed() >= VideoState::STALE_AFTER;
         if (relay.needs_key() || media.needs_keyframe() || stale)
             && media.request_keyframe().await.is_none()

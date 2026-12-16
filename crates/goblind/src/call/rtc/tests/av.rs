@@ -89,6 +89,10 @@ mod pattern;
 #[tokio::test]
 #[ignore = "requires the live-video UI, SDL and FFmpeg under target/live-sim"]
 async fn native_call() {
+    let _ = env_logger::Builder::new()
+        .filter_module("goblind::call::rtc", log::LevelFilter::Info)
+        .is_test(true)
+        .try_init();
     timeout(Duration::from_secs(30), exercise())
         .await
         .expect("native call timed out");
@@ -334,7 +338,9 @@ async fn drive_controls(
         // three complete reads together after playback starts. Speech at
         // the mic during a reply represents speaker echo and must be gated.
         let replying = tick < reply_until;
-        let talking = matches!(tick, 0..=113 | 210..=245 | 342..=377);
+        // The second follow-up starts on the first recorder burst after
+        // the 320 ms echo gate and the discard of pre-transition samples.
+        let talking = matches!(tick, 0..=113 | 210..=245 | 324..=359);
         let blocks = if (126..750).contains(&tick) { 3 } else { 1 };
         // An open but starved capture pipe after the first reply is
         // distinct from EOF. The send clock must keep running in silence.
@@ -359,14 +365,14 @@ async fn drive_controls(
         match tick {
             20..=39 | 76..=114 => assert!(audible),
             40 | 65 => writeln!(input, "f1").unwrap(),
-            48..=64 | 115..=123 | 135..=210 | 267..=305 | 399..=499 => assert!(!audible),
+            48..=64 | 115..=123 | 135..=210 | 267..=324 | 381..=499 => assert!(!audible),
             211..=246 => followups[0] += usize::from(audible),
-            343..=378 => followups[1] += usize::from(audible),
-            247..=257 | 379..=389 => assert!(!audible),
-            390 => {
+            325..=360 => followups[1] += usize::from(audible),
+            247..=257 | 361..=371 => assert!(!audible),
+            372 => {
                 println!("Follow-up speech delivered (20 ms frames out of 36 each): {followups:?}");
                 assert_eq!(followups, [36, 36]);
-                assert_eq!(responses, [124, 256, 388]);
+                assert_eq!(responses, [124, 256, 370]);
                 println!("Speech-triggered replies at ticks {responses:?}");
             }
             500 => {
