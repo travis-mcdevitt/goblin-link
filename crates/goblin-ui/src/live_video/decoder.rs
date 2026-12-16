@@ -172,6 +172,7 @@ async fn pictures(
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let mut matte = super::matte::Matte::default();
     loop {
         let mut marker = [0u8; 6];
         reader.read_exact(&mut marker).await?;
@@ -180,7 +181,14 @@ async fn pictures(
         }
         let mut yuv = vec![0; w * h * 3 / 2];
         reader.read_exact(&mut yuv).await?;
-        if tx.send(Some(Arc::new(Frame { w, h, yuv }))).is_err() {
+        let mut frame = Frame {
+            w,
+            h,
+            yuv,
+            matte: None,
+        };
+        frame.matte = matte.update(&frame);
+        if tx.send(Some(Arc::new(frame))).is_err() {
             return Ok(());
         }
     }

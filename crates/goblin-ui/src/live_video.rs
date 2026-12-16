@@ -1,6 +1,7 @@
 //! Receive only. The display never owns the microphone or the call.
 mod annex;
 mod decoder;
+mod matte;
 use decoder::{Decoder, Stream};
 use goblin_ipc::types::VideoState;
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
@@ -19,6 +20,7 @@ pub struct Frame {
     w: usize,
     h: usize,
     yuv: Vec<u8>,
+    pub(crate) matte: Option<[u8; 3]>,
 }
 
 impl Frame {
@@ -37,15 +39,18 @@ impl Frame {
         let mut rgb = Vec::with_capacity(y.len() * 3);
         for (i, &luma) in y.iter().enumerate() {
             let j = (i / self.w / 2) * (self.w / 2) + (i % self.w) / 2;
-            let a = 298 * (i32::from(luma) - 16);
-            let b = i32::from(u[j]) - 128;
-            let c = i32::from(v[j]) - 128;
-            for value in [a + 409 * c, a - 100 * b - 208 * c, a + 516 * b] {
-                rgb.push(((value + 128) >> 8).clamp(0, 255) as u8);
-            }
+            rgb.extend_from_slice(&rgb_pixel(luma, u[j], v[j]));
         }
         rgb
     }
+}
+
+fn rgb_pixel(y: u8, u: u8, v: u8) -> [u8; 3] {
+    let a = 298 * (i32::from(y) - 16);
+    let b = i32::from(u) - 128;
+    let c = i32::from(v) - 128;
+    [a + 409 * c, a - 100 * b - 208 * c, a + 516 * b]
+        .map(|value| ((value + 128) >> 8).clamp(0, 255) as u8)
 }
 
 #[derive(Clone, Default)]

@@ -2833,6 +2833,20 @@ impl App {
         // dispatch while the borrow-held Painter is alive. Live re-theming takes effect next
         // frame, which is imperceptible.
         let theme = self.theme.clone();
+        #[cfg(feature = "live-video")]
+        let (theme, showing_video) = {
+            // Use the existing CPU or GPU page clear. Never recolour an
+            // overlay, the avatar fallback, or the owner's saved theme.
+            let picture = self.video_frame();
+            let mut theme = theme;
+            if let Some([r, g, b]) = picture.as_ref().and_then(|frame| frame.matte) {
+                theme.pal.page = Color::rgb(r, g, b);
+            }
+            self.video_on_screen = picture.is_some();
+            (theme, self.video_on_screen)
+        };
+        #[cfg(not(feature = "live-video"))]
+        let showing_video = false;
         let prof0 = std::time::Instant::now();
         let mut p = Painter::new(canvas, ui, &theme, now_ms);
         p.clear_page();
@@ -2907,14 +2921,6 @@ impl App {
             .as_ref()
             .or_else(|| hermes.then(|| hermes_face(self.theme.mode)).flatten());
         let settings_items = screens::SettingsTab::ALL.map(|t| t.item());
-        #[cfg(feature = "live-video")]
-        let showing_video = self.video_frame().is_some();
-        #[cfg(feature = "live-video")]
-        {
-            self.video_on_screen = showing_video;
-        }
-        #[cfg(not(feature = "live-video"))]
-        let showing_video = false;
         let header = Header {
             back_title: side_title.as_deref(),
             // Only Settings has pages to turn.
@@ -2950,7 +2956,7 @@ impl App {
             }),
             name: &agent_name,
             state_caption: if on_chat { state_caption } else { "" },
-            fade: on_chat,
+            fade: on_chat && !showing_video,
             link: dev.link,
             battery: dev.battery,
             charging: dev.charging,

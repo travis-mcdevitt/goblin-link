@@ -46,6 +46,13 @@ progressive Baseline 4:2:0, at most 768 pixels along either coded edge and
 393,216 coded pixels. Resizing needs a fresh IDR. A gap restores the avatar
 and requests a keyframe. A stuck or failed decoder gets one restart.
 
+The picture keeps its aspect ratio. For the surrounding matte, the decoder
+samples 16 points just inside each side. At least 24 of the 32 must agree
+with the median colour. Busy edges retain the previous matte or the theme
+background if none was found. A change must persist for three frames before
+the matte eases toward it. The UI uses its normal page clear and restores
+the theme whenever the picture is hidden.
+
 The two-second deadline starts at the last complete video unit. Both the
 daemon and viewer expire video after 1.75 s, leaving 250 ms for the audio
 tick, relay, UI polling and presentation. The viewer watches input and

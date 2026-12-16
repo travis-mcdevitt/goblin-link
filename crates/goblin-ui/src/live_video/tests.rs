@@ -22,6 +22,7 @@ fn buffered_pictures_cannot_override_source_loss() {
             w: 2,
             h: 2,
             yuv: vec![0; 6],
+            matte: None,
         }))
     };
     tx.send_replace(picture());
@@ -224,7 +225,9 @@ async fn real_decode_gap_and_resize() {
         panic!("no frame")
     };
     assert_eq!(frame.size(), (448, 768));
-    assert!(frame.rgb()[0] > 245);
+    let rgb = frame.rgb();
+    assert!(rgb[0] > 245);
+    assert_eq!(frame.matte.unwrap(), rgb[..3]);
     // Repeated probes may each acknowledge another decoded keyframe.
     // The original input deadline still covers all of them.
     loop {
