@@ -128,6 +128,7 @@ impl App {
             && self.talk_button.is_none()
             && !self.keyboard_open
             && self.data.call().is_none()
+            && self.waiting_request().is_none()
             && !self.request_just_left();
         if matches!(self.overlay, Overlay::Upgrade) && !clear {
             self.overlay = Overlay::None;
@@ -355,6 +356,21 @@ mod tests {
         remember(&path, "v0.0.1").unwrap();
         let (app, _) = launch(dir.path(), None, "");
         assert!(matches!(app.overlay, Overlay::Welcome));
+    }
+
+    #[test]
+    fn an_approval_interrupts_the_notes_without_dismissing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MARKER);
+        remember(&path, "v0.0.1").unwrap();
+        let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Muse), "");
+        assert!(matches!(app.overlay, Overlay::Upgrade));
+        app.data.set_demo_scenario("request");
+        app.tick(&mut ui, 200);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(app.upgrade.is_some());
+        assert_eq!(fs::read_to_string(path).unwrap().trim(), "v0.0.1");
+        assert!(app.data.demo_answers().is_empty());
     }
 
     #[test]
