@@ -173,6 +173,8 @@ impl AgentKind {
 /// One profile (an agent this handheld can serve), as the app lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileEntry {
+    /// Random profile reference independent of pairing.
+    pub profile_ref: Option<String>,
     /// Local random reference. It follows the pairing across profile renames.
     pub pairing_ref: Option<String>,
     /// The profile's name.
@@ -418,6 +420,10 @@ pub trait DataProvider {
     /// The profiles on this handheld; empty when they cannot be listed.
     fn profiles(&self) -> Vec<ProfileEntry> {
         Vec::new()
+    }
+    /// A single active profile, after the daemon has confirmed the selection.
+    fn update_profile(&self) -> Option<&ProfileEntry> {
+        None
     }
     /// Confirmed pairing and connection generation for an update draft.
     /// A provider that cannot confirm the recipient must decline.
@@ -787,6 +793,7 @@ impl MockProvider {
             autostart: Some(false),
             profiles: vec![
                 ProfileEntry {
+                    profile_ref: Some("profile-11111111111111111111111111111111".into()),
                     pairing_ref: Some("muse-11111111111111111111111111111111".into()),
                     name: "personal".into(),
                     active: true,
@@ -794,6 +801,7 @@ impl MockProvider {
                     agent: Some(AgentKind::Muse),
                 },
                 ProfileEntry {
+                    profile_ref: Some("profile-22222222222222222222222222222222".into()),
                     pairing_ref: Some("muse-22222222222222222222222222222222".into()),
                     name: "work".into(),
                     active: false,
@@ -976,11 +984,16 @@ impl DataProvider for MockProvider {
     fn profiles(&self) -> Vec<ProfileEntry> {
         self.profiles.clone()
     }
-    fn update_target(&self) -> Option<(&str, u64)> {
+    fn update_profile(&self) -> Option<&ProfileEntry> {
         let mut active = self.profiles.iter().filter(|p| p.active);
         let p = active.next()?;
-        let key = p.update_key()?;
-        active.next().is_none().then_some((key, 0))
+        active.next().is_none().then_some(p)
+    }
+    fn update_target(&self) -> Option<(&str, u64)> {
+        if self.device.link != LinkState::Connected {
+            return None;
+        }
+        Some((self.update_profile()?.update_key()?, 0))
     }
     fn switch_profile(&mut self, name: &str) -> Result<(), String> {
         if !self.profiles.iter().any(|p| p.name == name) {
@@ -997,6 +1010,7 @@ impl DataProvider for MockProvider {
             .find(|n| !self.profiles.iter().any(|p| &p.name == n))
             .unwrap_or_default();
         self.profiles.push(ProfileEntry {
+            profile_ref: Some(format!("profile-{:032x}", self.profiles.len() + 1)),
             pairing_ref: None,
             agent: None,
             name: name.clone(),

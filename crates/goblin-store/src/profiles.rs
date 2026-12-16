@@ -633,7 +633,17 @@ impl Profile {
                 "muse"
             }
         };
-        let path = self.dir.join(UPDATE_ID);
+        self.update_reference(UPDATE_ID, kind)
+    }
+
+    /// Identifies a profile even before pairing, without recording its name.
+    pub fn profile_ref(&self) -> Option<String> {
+        let _guard = UPDATE_LOCK.lock().ok()?;
+        self.update_reference("profile-update-id", "profile")
+    }
+
+    fn update_reference(&self, file: &str, kind: &str) -> Option<String> {
+        let path = self.dir.join(file);
         let mut bytes = [0u8; 16];
         match fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() && m.len() == 16 => {

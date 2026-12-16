@@ -1,9 +1,9 @@
-//! Device notes appear once. Only pairings present on the first launch
-//! of an update get offers. The UI never opens profiles or credentials.
+//! A profile can read notes offline without consuming its paired offer.
 use super::*;
 #[cfg(test)]
 use crate::data::AgentKind;
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -98,24 +98,24 @@ fn launch_state(path: &Path, tag: &str, prior_ui: bool) -> io::Result<Launch> {
 
 const OFFERS: &str = "update-offers";
 
-/// Snapshot the pairings on the first launch of this version. Only random
-/// references are stored here. A later pairing has no update to catch up on.
+/// Store only opaque references for this upgrade, including profiles added later.
+#[derive(Default)]
 struct Offers {
-    device: bool,
-    remaining: Vec<String>,
+    seen: BTreeSet<String>,
 }
 
 impl Offers {
     fn save(&self, path: &Path) -> io::Result<()> {
         let mut lines = vec![TAG];
-        if self.device {
-            lines.push("device");
+        lines.extend(self.seen.iter().map(String::as_str));
+        let body = lines.join("\n");
+        if body.len() >= 65536 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        lines.extend(self.remaining.iter().map(String::as_str));
-        remember(path, &lines.join("\n"))
+        remember(path, &body)
     }
 
-    fn load(path: &Path, new_update: bool) -> io::Result<Option<Self>> {
+    fn load(path: &Path, new_update: bool) -> io::Result<Self> {
         let mut text = String::new();
         match OpenOptions::new()
             .read(true)
@@ -135,17 +135,16 @@ impl Offers {
         let mut lines = text.lines();
         if let Some(tag) = lines.next() {
             if tag == TAG {
-                return Ok(Some(Self {
-                    device: lines.clone().any(|v| v == "device"),
-                    remaining: lines.filter(|v| *v != "device").map(String::from).collect(),
-                }));
+                return Ok(Self {
+                    seen: lines.map(String::from).collect(),
+                });
             }
             if version(tag).is_none() || version(tag) > version(TAG) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
         if new_update {
-            Ok(None)
+            Ok(Self::default())
         } else {
             Err(io::ErrorKind::NotFound.into())
         }
@@ -155,8 +154,8 @@ impl Offers {
 pub(super) struct Notice {
     path: PathBuf,
     facts: String,
-    offers: Option<Offers>,
-    shown: Option<(String, u64)>,
+    offers: Offers,
+    shown: Option<Audience>,
     body: String,
     offset: f32,
     limit: f32,
@@ -170,11 +169,28 @@ fn section<'a>(facts: &'a str, heading: &str) -> Option<&'a str> {
     })
 }
 
-impl Notice {
-    fn matches(&self, target: Option<(&str, u64)>) -> bool {
-        self.shown
-            .as_ref()
-            .is_some_and(|(key, epoch)| target == Some((key.as_str(), *epoch)))
+#[derive(PartialEq)]
+struct Audience {
+    profile: String,
+    recipient: Option<(String, u64)>,
+    kind: Option<crate::data::AgentKind>,
+}
+
+impl Audience {
+    fn current(data: &dyn DataProvider) -> Option<Self> {
+        let active = data.update_profile()?;
+        let profile = active.profile_ref.as_deref()?;
+        let id = profile.strip_prefix("profile-")?;
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(Self {
+            profile: profile.to_owned(),
+            recipient: data
+                .update_target()
+                .map(|(key, epoch)| (key.to_owned(), epoch)),
+            kind: active.agent.filter(|_| active.paired),
+        })
     }
 }
 
@@ -231,36 +247,9 @@ impl App {
         let Some(notes) = &mut self.upgrade else {
             return false;
         };
-        if notes.offers.is_none() {
-            let profiles = self.data.profiles();
-            if profiles.iter().filter(|p| p.active).count() != 1 {
-                return false;
-            }
-            // A damaged Hermes record is listed so it can be unpaired.
-            // Only snapshot confirmed recipients. Never let one broken
-            // profile hide other offers or admit a later pairing.
-            let remaining: Vec<_> = profiles
-                .iter()
-                .filter_map(|p| p.update_key().map(String::from))
-                .collect();
-            let offers = Offers {
-                device: true,
-                remaining,
-            };
-            if offers.remaining.len() > 1024
-                || offers.save(&notes.path.with_file_name(OFFERS)).is_err()
-            {
-                self.upgrade = None;
-                return false;
-            }
-            if offers.remaining.is_empty() {
-                let _ = remember(&notes.path, TAG);
-            }
-            notes.offers = Some(offers);
-        }
-        let target = self.data.update_target();
+        let target = Audience::current(self.data.as_ref());
         if matches!(self.overlay, Overlay::Upgrade) {
-            if !clear || !notes.matches(target) {
+            if !clear || notes.shown != target {
                 notes.shown = None;
                 self.overlay = Overlay::None;
                 return true;
@@ -274,50 +263,53 @@ impl App {
         {
             return false;
         }
-        let Some((key, epoch)) = target else {
+        let Some(target) = target else {
             return false;
         };
-        let Some(offers) = &notes.offers else {
-            return false;
-        };
-        if !offers.remaining.iter().any(|k| k == key) {
+        let key = target
+            .recipient
+            .as_ref()
+            .map_or(&target.profile, |(key, _)| key);
+        if notes.offers.seen.contains(key) {
             return false;
         }
-        let Some(kind) = self.data.agent_kind() else {
-            return false;
-        };
-        let device = section(&notes.facts, "Device").filter(|_| offers.device);
-        let specific = section(&notes.facts, kind.label());
-        // Older unsectioned releases have only a device notice.
+        let device = section(&notes.facts, "Device");
+        let specific = target.kind.and_then(|k| section(&notes.facts, k.label()));
         let legacy = (!notes.facts.starts_with("Device\n")
             && !notes.facts.starts_with("Hermes\n")
-            && !notes.facts.starts_with("Muse\n")
-            && offers.device)
-            .then_some(notes.facts.as_str());
-        notes.body = [device, legacy, specific]
+            && !notes.facts.starts_with("Muse\n"))
+        .then_some(notes.facts.as_str());
+        let help = target
+            .recipient
+            .is_some()
+            .then_some("An optional message helps your agent understand this app update.");
+        notes.body = [help, device, legacy, specific]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join("\n\n");
         if notes.body.is_empty() {
-            return false;
+            notes.body = "Goblin Link has been updated.".into();
         }
-        notes.shown = Some((key.to_owned(), epoch));
+        notes.shown = Some(target);
         notes.offset = 0.;
         notes.limit = 0.;
         self.overlay = Overlay::Upgrade;
         true
     }
 
-    fn can_ask(&self) -> bool {
+    fn current_notice(&self) -> bool {
         self.composer.is_empty()
             && self.data.active_chat() == MAIN_CHAT
             && self.waiting_request().is_none()
-            && self
-                .upgrade
-                .as_ref()
-                .is_some_and(|n| n.matches(self.data.update_target()))
+            && self.upgrade.as_ref().is_some_and(|n| {
+                n.shown.is_some() && n.shown == Audience::current(self.data.as_ref())
+            })
     }
+    fn can_ask(&self) -> bool {
+        self.current_notice() && self.data.update_target().is_some()
+    }
+
     // Both Start shortcuts pass here. Also clear the draft before drawing
     // another profile, even if a rename has temporarily borrowed the keyboard.
     pub(super) fn discard_stale_upgrade_draft(&mut self) -> bool {
@@ -338,23 +330,23 @@ impl App {
     }
 
     pub(super) fn handle_upgrade(&mut self, ev: InputEvent) {
-        if !self.can_ask() || self.data.call().is_some() || self.request_just_left() {
+        if !self.current_notice() || self.data.call().is_some() || self.request_just_left() {
             return;
         }
-        let ask = ev.just_pressed(Button::A);
+        let ask = ev.just_pressed(Button::A) && self.can_ask();
         if ask || ev.just_pressed(Button::B) {
             let Some(notes) = &mut self.upgrade else {
                 return;
             };
-            let Some((key, epoch)) = notes.shown.take() else {
+            let Some(shown) = notes.shown.take() else {
                 return;
             };
-            let Some(offers) = &mut notes.offers else {
-                return;
-            };
-            offers.remaining.retain(|k| k != &key);
-            offers.device = false;
-            if offers
+            notes.offers.seen.insert(shown.profile);
+            if let Some((key, _)) = &shown.recipient {
+                notes.offers.seen.insert(key.clone());
+            }
+            if notes
+                .offers
                 .save(&notes.path.with_file_name(OFFERS))
                 .and_then(|_| remember(&notes.path, TAG))
                 .is_err()
@@ -362,7 +354,7 @@ impl App {
                 eprintln!("Could not save the update marker");
             }
             if ask {
-                self.upgrade_draft = Some((key, epoch));
+                self.upgrade_draft = shown.recipient;
                 let name: String = self
                     .data
                     .agent_name()
@@ -375,9 +367,8 @@ impl App {
                 } else {
                     format!("Hi {}, ", name.trim())
                 };
-                let changes = notes.body.split_whitespace().collect::<Vec<_>>().join(" ");
                 self.composer = format!(
-                    "{greeting}I updated to Goblin Link {TAG}. {changes} What should I try first?"
+                    "{greeting}I updated Goblin Link to {TAG}. Read these release notes so you know what changed in the app: https://github.com/travis-mcdevitt/goblin-link/releases/tag/{TAG} Focus on the changes that apply to our setup."
                 );
                 self.kb = KeyboardState::default();
                 self.keyboard_open = true;
@@ -406,7 +397,11 @@ impl App {
         let top = pad + m.title * 1.6;
         let h = (bounds.h - top - m.hintbar - pad).max(1.);
         p.line(
-            &format!("What’s new in {TAG} · {}", self.data.agent_name()),
+            &if ask {
+                format!("What’s new in {TAG} · {}", self.data.agent_name())
+            } else {
+                format!("What’s new in {TAG}")
+            },
             TextRole::Title,
             x,
             pad,
@@ -429,7 +424,7 @@ impl App {
         p.canvas.set_clip(clip);
         let mut hints = Hints::new();
         if ask {
-            hints = hints.add(Button::A, "Draft question");
+            hints = hints.add(Button::A, "Draft message");
         }
         hints = hints.add(Button::B, "Done");
         if notes.limit > 0. {
@@ -541,10 +536,11 @@ mod tests {
         tap(&mut app, &mut ui, Button::A);
         assert!(app.keyboard_open && app.composer.contains(TAG));
         assert!(!app.composer.contains('\n'));
-        assert!(app
-            .composer
-            .contains(&body.split_whitespace().collect::<Vec<_>>().join(" ")));
-        assert!(app.composer.ends_with("What should I try first?"));
+        assert!(body.contains("optional message helps your agent understand this app update"));
+        assert!(!app.composer.contains("Try video"));
+        assert!(app.composer.contains(&format!(
+            "https://github.com/travis-mcdevitt/goblin-link/releases/tag/{TAG} "
+        )));
         assert_eq!(app.data.main_chat().len(), count);
         let draft = app.composer.clone();
         tap(&mut app, &mut ui, Button::Start);
@@ -579,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn separate_pairings_share_only_the_device_notice() {
+    fn each_profile_sees_general_and_only_its_provider_changes() {
         let dir = tempfile::tempdir().unwrap();
         remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
         let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Hermes), "");
@@ -595,9 +591,7 @@ mod tests {
         assert!(matches!(app.overlay, Overlay::Upgrade));
         let body = &app.upgrade.as_ref().unwrap().body;
         assert!(
-            body.contains("video")
-                && !body.contains("Press Y")
-                && !body.contains("After an update")
+            body.contains("video") && !body.contains("Press Y") && body.contains("After an update")
         );
         tap(&mut app, &mut ui, Button::A);
         assert!(!app.composer.contains("Hermes"));
@@ -618,15 +612,14 @@ mod tests {
         app.prepare_upgrade(dir.path(), true, "Muse\nVideo\n\nHermes\nCommands");
         app.tick(&mut ui, 100);
         assert!(matches!(app.overlay, Overlay::Upgrade));
-        assert_eq!(app.upgrade.as_ref().unwrap().body, "Video");
+        assert!(app.upgrade.as_ref().unwrap().body.contains("Video"));
         tap(&mut app, &mut ui, Button::B);
         app.data.switch_profile("work").unwrap();
         app.tick(&mut ui, 200);
-        assert!(matches!(app.overlay, Overlay::None));
-        assert_eq!(
-            fs::read_to_string(dir.path().join(OFFERS)).unwrap().trim(),
-            TAG
-        );
+        assert!(matches!(app.overlay, Overlay::Upgrade));
+        assert!(!app.can_ask());
+        tap(&mut app, &mut ui, Button::A);
+        assert!(app.composer.is_empty());
     }
 
     #[test]
@@ -647,17 +640,27 @@ mod tests {
             assert!(matches!(app.overlay, Overlay::None));
         }
         let state = fs::read_to_string(dir.path().join(OFFERS)).unwrap();
-        assert_eq!(state.trim(), TAG);
+        assert_eq!(state.lines().count(), 5);
+        assert!(!state.contains("elsewhere") && !state.contains("personal"));
     }
 
     #[test]
-    fn fresh_installs_and_later_pairings_get_no_catch_up() {
+    fn only_a_real_upgrade_offers_later_pairings() {
         for fresh in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             if !fresh {
                 remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
-                let (app, _) = launch(dir.path(), None, "");
+                let (mut app, mut ui) = launch(dir.path(), None, "");
                 assert!(matches!(app.overlay, Overlay::Welcome));
+                tap(&mut app, &mut ui, Button::B);
+                app.tick(&mut ui, 200);
+                assert!(matches!(app.overlay, Overlay::Upgrade));
+                assert!(!app.can_ask());
+                tap(&mut app, &mut ui, Button::A);
+                assert!(app.composer.is_empty());
+                tap(&mut app, &mut ui, Button::B);
+                app.tick(&mut ui, 300);
+                assert!(matches!(app.overlay, Overlay::None));
             } else {
                 let mut app =
                     App::with_provider(Theme::new(Mode::Light, 1.), Box::new(MockProvider::new()));
@@ -665,19 +668,78 @@ mod tests {
                 assert!(app.upgrade.is_none());
             }
             let (app, _) = launch(dir.path(), Some(AgentKind::Muse), "");
+            assert_eq!(app.can_ask(), !fresh);
+        }
+    }
+
+    #[test]
+    fn profiles_added_after_dismissal_and_replacements_get_one_offer_each() {
+        let dir = tempfile::tempdir().unwrap();
+        remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+        let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Muse), "");
+        tap(&mut app, &mut ui, Button::B);
+        for (id, eligible) in [(3, true), (3, false), (4, true), (4, false)] {
+            let mut mock = MockProvider::new();
+            let name = mock.create_profile().unwrap();
+            mock.switch_profile(&name).unwrap();
+            let added = mock.profiles.last_mut().unwrap();
+            added.paired = true;
+            added.agent = Some(AgentKind::Muse);
+            added.pairing_ref = Some(format!("muse-{id:032x}"));
+            let mut app = App::with_provider(Theme::new(Mode::Light, 1.), Box::new(mock));
+            app.prepare_upgrade(dir.path(), true, "Device\nGeneral");
+            app.tick(&mut ui, 100);
+            assert_eq!(app.can_ask(), eligible);
+            if eligible {
+                tap(&mut app, &mut ui, Button::B);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_and_offline_get_read_only_notes_then_one_verified_offer() {
+        for unknown in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+            let mut mock = MockProvider::new();
+            if unknown {
+                mock.profiles[0].agent = None;
+            } else {
+                mock.device.link = goblin_ui_kit::widgets::LinkState::Reconnecting;
+            }
+            let mut app = App::with_provider(Theme::new(Mode::Light, 1.), Box::new(mock));
+            let mut ui = Ui::new().unwrap();
+            app.prepare_upgrade(
+                dir.path(),
+                true,
+                "Device\nGeneral\n\nMuse\nVideo\n\nHermes\nCommands",
+            );
+            app.tick(&mut ui, 100);
+            assert!(matches!(app.overlay, Overlay::Upgrade));
+            assert!(!app.can_ask());
+            let body = &app.upgrade.as_ref().unwrap().body;
+            assert!(body.contains("General") && !body.contains("Commands"));
+            assert_eq!(body.contains("Video"), !unknown);
+            tap(&mut app, &mut ui, Button::A);
+            assert!(app.composer.is_empty());
+            tap(&mut app, &mut ui, Button::B);
+            let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Muse), "");
+            assert!(app.can_ask());
+            tap(&mut app, &mut ui, Button::B);
+            let (app, _) = launch(dir.path(), Some(AgentKind::Muse), "");
             assert!(matches!(app.overlay, Overlay::None));
         }
     }
 
     #[test]
-    fn hermes_question_is_explicit_and_never_includes_muse_facts() {
+    fn hermes_message_is_explicit_and_never_includes_muse_facts() {
         let dir = tempfile::tempdir().unwrap();
         remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
         let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Hermes), "");
         let count = app.data.main_chat().len();
         tap(&mut app, &mut ui, Button::A);
         assert_eq!(app.data.main_chat().len(), count);
-        assert!(app.composer.contains("Press Y") && !app.composer.contains("video"));
+        assert!(!app.composer.contains("Press Y") && !app.composer.contains("video"));
         tap(&mut app, &mut ui, Button::Start);
         assert_eq!(app.data.main_chat().len(), count + 1);
     }

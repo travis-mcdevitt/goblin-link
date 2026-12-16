@@ -4013,6 +4013,11 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
                 .map_err(store_err)?
                 .into_iter()
                 .map(|p| ProfileInfo {
+                    profile_ref: state
+                        .profiles
+                        .profile(&p.name)
+                        .ok()
+                        .and_then(|p| p.profile_ref()),
                     pairing_ref: p
                         .agent
                         .and_then(|_| state.profiles.profile(&p.name).ok()?.pairing_ref()),

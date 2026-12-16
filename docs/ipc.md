@@ -65,7 +65,7 @@ battery?: {percent, charging}, uptime_s, version}`.
 
 | Method | Params | Result |
 |---|---|---|
-| `profile.list` | — | `{active, profiles: [{name, paired, has_sdk_token, pairing_ref?, agent?: "muse"\|"hermes"}]}`; `agent` is absent while a profile is unpaired. A valid pairing may include an opaque local `pairing_ref` for update offers. This follows a profile rename and changes on re-pairing |
+| `profile.list` | — | `{active, profiles: [{name, paired, has_sdk_token, profile_ref?, pairing_ref?, agent?: "muse"\|"hermes"}]}`; `agent` is absent while a profile is unpaired. The opaque local `profile_ref` follows renames even while unpaired. A valid pairing may include an opaque local `pairing_ref` for update offers. This follows a profile rename and changes on re-pairing |
 | `profile.create` | `{name}` | `{}` |
 | `profile.rename` / `profile.delete` | `{name, new_name?}` | `{}` |
 | `profile.switch` | `{name}` | `{}` — daemon reconnects under the new profile; emits `daemon.profile_changed`. Current profile is a no-op. `Busy` during a switch, pairing, or call |

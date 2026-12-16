@@ -94,7 +94,7 @@ manual dev install. Our update screen follows Goblin Link's release order instea
 
 Edit `RELEASE-NOTES.txt` for a dev build. Use plain paragraphs up to 2048 bytes.
 Use the plain headings `Device`, `Muse` and `Hermes` on their own lines.
-Separate sections with a blank line. Device changes appear once. Each provider's
+Separate sections with a blank line. Each profile sees the Device section. Each provider's
 section appears only for its paired profiles. Keep one paragraph per section.
 The dev stamp puts them under the generated tag in the build's copy of `pak.json`.
 Stable builds use the matching changelog entry already there. The UI embeds that entry.
@@ -103,11 +103,14 @@ against the planned text and uses the file as the GitHub release notes.
 
 The launcher selects the existing data directory, including the older `musegadget`
 location. It keeps one tag in `last-update` outside the Pak. A fresh install records
-its version silently. The first profile list after an update sets aside an
-offer for each existing pairing in `update-offers`. The random `update-id`
-in each profile follows renames and token refreshes. A later pairing does
-not inherit the offer. Dismissal or drafting consumes only that pairing's
-offer and records the highest version seen. Rolling back
+its version silently. After an upgrade, `update-offers` records which profiles
+have read the notes and which pairings have received the option to draft a
+message. Profiles added later qualify too. The random `profile-update-id`
+follows a rename. The separate `update-id` survives token refreshes and
+changes on re-pairing. Reading offline or unpaired leaves the paired offer
+available. Unknown agents get general notes only. The editable message
+links to the exact GitHub release. Only Start sends it to the verified pairing.
+Dismissing or drafting records the highest version seen. Rolling back
 doesn't lower it. Versions through v0.1.1 left no marker. For those, only a pre-existing
 native UI log suggests a previous launch. We check its presence before opening it, never
 its contents. Removing the log can hide an upgrade. Retained data can make a reinstall

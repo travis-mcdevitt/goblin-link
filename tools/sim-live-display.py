@@ -171,7 +171,8 @@ async def upgrade(directory, switch=None, agent="muse"):
                 reply = EXAMPLES.get(method, {}).get('result', {})
                 if method == 'profile.list':
                     reply = dict(active='dev', profiles=[dict(name='dev', paired=True,
-                                 has_sdk_token=True, agent=agent, pairing_ref=key)])
+                                 has_sdk_token=True, agent=agent, pairing_ref=key,
+                                 profile_ref="profile-" + "1" * 32)])
                 if method == 'daemon.status':
                     reply = dict(reply, agent={'name': name})
                 if method == 'requests.list':
@@ -227,12 +228,10 @@ async def upgrade(directory, switch=None, agent="muse"):
                 print('start', file=fifo)
                 method, params = await asyncio.wait_for(sent.get(), 2)
                 assert method == 'chat.send' and params['chat'] == 'main'
-                facts = pak['changelog'][tag]
-                if facts.startswith('Device\n'):
-                    sections = dict(part.split('\n', 1) for part in facts.split('\n\n'))
-                    facts = sections['Device'] + ' ' + sections[agent.title()]
-                changes = ' '.join(facts.split())
-                assert params['text'] == f'Hi {name}, I updated to Goblin Link {tag}. {changes} What should I try first?'
+                url = f'https://github.com/travis-mcdevitt/goblin-link/releases/tag/{tag}'
+                assert params['text'] == (
+                    f'Hi {name}, I updated Goblin Link to {tag}. Read these release notes '
+                    f'so you know what changed in the app: {url} Focus on the changes that apply to our setup.')
                 assert params['expected_pairing'] == key
                 assert not params.get('request')
                 print('quit', file=fifo)

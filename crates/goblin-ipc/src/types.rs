@@ -775,6 +775,9 @@ pub struct BuildsRemoveParams {
 /// Profile summary of `profile.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileInfo {
+    /// Opaque local reference following profile renames, even while unpaired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_ref: Option<String>,
     /// Opaque local pairing reference, independent of the profile name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_ref: Option<String>,

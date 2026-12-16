@@ -680,11 +680,7 @@ impl LiveProvider {
                 {
                     let mut active = list.profiles.iter().filter(|p| p.name == list.active);
                     if let Some(p) = active.next() {
-                        if ok
-                            && active.next().is_none()
-                            && p.paired
-                            && matches!(p.agent.as_deref(), Some("muse" | "hermes"))
-                        {
+                        if ok && active.next().is_none() {
                             self.listed_profile = Some(p.name.clone());
                         }
                     }
@@ -692,14 +688,15 @@ impl LiveProvider {
                         .profiles
                         .into_iter()
                         .map(|p| crate::data::ProfileEntry {
+                            profile_ref: p.profile_ref,
                             pairing_ref: p.pairing_ref,
                             active: p.name == list.active,
                             name: p.name,
                             paired: p.paired,
                             agent: match p.agent.as_deref() {
                                 Some("hermes") => Some(crate::data::AgentKind::Hermes),
-                                Some(_) => Some(crate::data::AgentKind::Muse),
-                                None => None,
+                                Some("muse") => Some(crate::data::AgentKind::Muse),
+                                _ => None,
                             },
                         })
                         .collect();
@@ -1588,10 +1585,9 @@ impl DataProvider for LiveProvider {
         self.profiles.clone()
     }
 
-    fn update_target(&self) -> Option<(&str, u64)> {
+    fn update_profile(&self) -> Option<&crate::data::ProfileEntry> {
         let name = self.listed_profile.as_deref()?;
-        if !self.paired_status
-            || self.switching_profile
+        if self.switching_profile
             || name.is_empty()
             || name != self.profile
             || self.pending.values().any(|p| {
@@ -1608,12 +1604,16 @@ impl DataProvider for LiveProvider {
         {
             return None;
         }
-        let key = self
-            .profiles
+        self.profiles
             .iter()
-            .find(|p| p.active && p.name == name)?
-            .update_key()?;
-        Some((key, self.draft_epoch))
+            .find(|p| p.active && p.name == name && p.paired == self.paired_status)
+    }
+
+    fn update_target(&self) -> Option<(&str, u64)> {
+        if !self.paired_status || self.device.link != LinkState::Connected {
+            return None;
+        }
+        Some((self.update_profile()?.update_key()?, self.draft_epoch))
     }
 
     fn take_profile_error(&mut self) -> Option<String> {
@@ -1651,6 +1651,7 @@ impl DataProvider for LiveProvider {
         )?;
         // Shown at once; the daemon's list replaces it.
         self.profiles.push(crate::data::ProfileEntry {
+            profile_ref: None,
             pairing_ref: None,
             name: name.clone(),
             active: false,
@@ -2236,6 +2237,9 @@ mod tests {
         assert!(p.update_target().is_none());
         status(&mut p, "one", true);
         let (_, first) = p.update_target().unwrap();
+        p.device.link = LinkState::Reconnecting;
+        assert!(p.update_profile().is_some() && p.update_target().is_none());
+        p.device.link = LinkState::Connected;
         p.pending.insert(2, Pending::Profiles);
         assert!(p.update_target().is_none());
         p.on_response(Response::success(2, serde_json::json!({})));

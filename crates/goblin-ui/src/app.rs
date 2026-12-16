@@ -4680,6 +4680,7 @@ mod clock_tests {
         use crate::data::{AgentKind, ProfileEntry};
         let labels = |paired, active, agent| -> Vec<&'static str> {
             profile_actions(&ProfileEntry {
+                profile_ref: None,
                 pairing_ref: None,
                 name: "p".into(),
                 active,

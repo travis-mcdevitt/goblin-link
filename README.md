@@ -51,9 +51,10 @@ To update, install over the old folder and open the app once. Profiles and pairi
 kept, and so is **Connect when the handheld starts**, except after an update from v0.1.0:
 turn it on once more. It is off after a fresh install.
 
-After an update, each paired profile shows its own changes the next time you use it.
-Press **B** to dismiss them or **A** to draft a question for the agent shown.
-Edit the draft and press **Start** to send it.
+After an update, each profile shows what changed the next time you use it.
+Press **B** to dismiss the notes. When connected, press **A** to draft a message
+that helps your agent understand the update. It includes a link to that version’s
+release notes. Edit it and press **Start** to send.
 
 ## Pair
 

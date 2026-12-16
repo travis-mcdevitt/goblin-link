@@ -1,5 +1,5 @@
 Device
-After an update, each paired agent can help you explore what changed. You can edit the question before sending.
+Each profile shows what changed after an update. You can edit a message with a link to the release notes before sending it.
 
 Muse
 Try experimental video calls in Settings → Alerts → Live video. It’s off by default. Muse’s media server sees your public IP address. You share audio only. Follow-up speech may be missed.

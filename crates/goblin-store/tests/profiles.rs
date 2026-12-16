@@ -372,6 +372,7 @@ fn hermes_pairing_round_trips_privately_and_rejects_damage() {
 fn update_reference_follows_rename_and_refresh_but_not_replacement() {
     let (_tmp, store) = store();
     let p = store.create("one").unwrap();
+    let profile = p.profile_ref().unwrap();
     assert!(p.pairing_ref().is_none());
     let pairing = Pairing::new(Secret::new("aa"), Secret::new("rr"), 1);
     p.save_new_pairing(&pairing).unwrap();
@@ -388,6 +389,7 @@ fn update_reference_follows_rename_and_refresh_but_not_replacement() {
     assert!(p.pairing_ref().is_none());
     p.save_pairing(&pairing).unwrap();
     assert_ne!(p.pairing_ref().unwrap(), second);
+    assert_eq!(p.profile_ref().unwrap(), profile);
 }
 
 #[test]
