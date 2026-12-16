@@ -31,6 +31,13 @@ impl Drop for Stream {
     fn drop(&mut self) {
         self.output.abort();
         let _ = self.child.start_kill();
+        // The per-call runtime can disappear immediately after this drop.
+        // Reap here on the dedicated decoder thread, without depending on
+        // a later call to collect this child. Bound the wait on a stuck OS.
+        let deadline = std::time::Instant::now() + Duration::from_millis(50);
+        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 impl Stream {
@@ -172,6 +179,7 @@ async fn pictures(
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let mut matte = super::matte::Matte::default();
     loop {
         let mut marker = [0u8; 6];
         reader.read_exact(&mut marker).await?;
@@ -180,7 +188,14 @@ async fn pictures(
         }
         let mut yuv = vec![0; w * h * 3 / 2];
         reader.read_exact(&mut yuv).await?;
-        if tx.send(Some(Arc::new(Frame { w, h, yuv }))).is_err() {
+        let mut frame = Frame {
+            w,
+            h,
+            yuv,
+            matte: None,
+        };
+        frame.matte = matte.update(&frame);
+        if tx.send(Some(Arc::new(frame))).is_err() {
             return Ok(());
         }
     }

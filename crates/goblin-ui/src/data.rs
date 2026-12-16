@@ -397,6 +397,11 @@ pub trait DataProvider {
     fn profiles(&self) -> Vec<ProfileEntry> {
         Vec::new()
     }
+    /// Confirmed Muse profile and connection generation for an update draft.
+    /// A provider that cannot confirm the recipient must decline.
+    fn muse_draft_target(&self) -> Option<(&str, u64)> {
+        None
+    }
     /// The kind of agent the profile in use is paired with.
     fn agent_kind(&self) -> Option<AgentKind> {
         self.profiles().into_iter().find(|p| p.active)?.agent
@@ -946,6 +951,12 @@ impl DataProvider for MockProvider {
     }
     fn profiles(&self) -> Vec<ProfileEntry> {
         self.profiles.clone()
+    }
+    fn muse_draft_target(&self) -> Option<(&str, u64)> {
+        let mut active = self.profiles.iter().filter(|p| p.active);
+        let p = active.next()?;
+        (active.next().is_none() && p.paired && p.agent == Some(AgentKind::Muse))
+            .then_some((&p.name, 0))
     }
     fn switch_profile(&mut self, name: &str) -> Result<(), String> {
         if !self.profiles.iter().any(|p| p.name == name) {

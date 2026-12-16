@@ -1,8 +1,14 @@
 # Experimental Muse Live video
 
-This is a simulator build for #203. The ordinary build has no direct call
-transport. Leave the feature out of release builds until live interoperability,
-handheld performance and owner review of the new network path are complete.
+Stable packages exclude the direct media transport. Development prereleases
+can include experimental video with explicit owner review of the network path
+on the PR and approval in the protected release environment. Leave video out
+of stable builds until live interoperability and handheld performance are verified.
+
+Video is off by default. Enabling it lets the media server selected by Muse
+see your public IP address. It receives microphone audio, never camera video.
+Follow-up speech may be missed. Captions and spoken hang-up are unavailable
+on this path. Use the end-call button to hang up.
 
 The daemon and UI must both be built with `live-video`. The profile switch
 `voice.live_video` defaults to off. The UI requests video only on a Muse call
@@ -23,6 +29,11 @@ sees the caller's network address. See [SECURITY.md](../SECURITY.md).
 * The daemon sends only Opus on SSRC 100 and keyframe feedback from 101.
   It accepts Opus on 200 and H.264 on 201. The Opus clock advances by 960
   per 20 ms. The microphone and speaker use 480 samples at 24 kHz.
+  The recorder supplies 40 ms blocks, sometimes several together. The
+  send loop holds up to 160 ms in order, drops the oldest excess and
+  clears pending samples during mute and assistant playback. The transition
+  tick discards queued reads on unmute, interruption and expiry of the echo
+  tail, so audio already buffered while gated cannot start another turn.
 * The normal audio call remains available before JOIN. After any attempted
   JOIN a fallback requires an acknowledged end-call. A muted or cancelled
   attempt never redials. Losing the media path during a call ends it.
@@ -42,6 +53,13 @@ It drops the texture when the picture is hidden. A new stream needs an IDR with 
 progressive Baseline 4:2:0, at most 768 pixels along either coded edge and
 393,216 coded pixels. Resizing needs a fresh IDR. A gap restores the avatar
 and requests a keyframe. A stuck or failed decoder gets one restart.
+
+The picture keeps its aspect ratio. For the surrounding matte, the decoder
+samples 16 points just inside each side. At least 24 of the 32 must agree
+with the median colour. Busy edges retain the previous matte or the theme
+background if none was found. A change must persist for three frames before
+the matte eases toward it. The UI uses its normal page clear and restores
+the theme whenever the picture is hidden.
 
 The two-second deadline starts at the last complete video unit. Both the
 daemon and viewer expire video after 1.75 s, leaving 250 ms for the audio
@@ -105,6 +123,27 @@ seconds after warm-up. These are separate measurements. They do not establish
 end-to-end latency, audio driver underruns, firmware compatibility, sustained
 display rate or power use on a handheld.
 
+## Microphone diagnostics
+
+Only playback above RMS 300 extends echo suppression. The last such frame
+covers 20 ms of sound and a 300 ms tail. Continuous quieter packets do not
+renew the deadline. On reopening, the pump discards the transition batch
+and accepts fresh reads from the next tick. Mute still takes precedence.
+
+The daemon writes one local `RTC mic` summary at info level when the
+direct media pump stops, including on local hang-up. It contains counts
+only, without samples, measured levels, identifiers or a turn timeline.
+
+* `reads` counts 40 ms blocks taken from the recorder channel. `sent`
+  counts successful 20 ms audio sends, including silence.
+* `muted` and `echo` count sends during each condition and may overlap.
+  `echo_ends` counts exits from echo suppression, including interruption.
+  `starved` counts sends with an open gate and no queued capture samples.
+* `signal` counts sends that met the existing microphone activity check.
+  `signal_after_echo` counts those after the first exit from suppression.
+  Activity can include background noise. A successful send does not
+  establish receipt, speech recognition or a completed provider turn.
+
 ## Native call simulation
 
 Run `tools/test-live-call.sh` after staging FFmpeg and SDL as above. It
@@ -119,6 +158,14 @@ native UI at 1024 × 768 against the IPC server
 with fixture replies. The real daemon call loop, speaker worker, private
 video socket, FFmpeg and SDL run together. A synthetic peer exchanges PCM
 at 20 ms intervals and sends a moving 448 × 768 H.264 pattern at 25 fps.
+Each reply requires speech followed by 200 ms of quiet. The test verifies
+all three replies at the speaker sink. After the first reply, capture pauses
+for 720 ms without closing. Two follow-up phrases then arrive in bursts of
+three 40 ms recorder blocks. The second starts with the first fresh burst
+after the echo gate releases. The test checks all 36 packets of each phrase,
+including while near-silent incoming packets continue. Separate tests
+cover the precise gate deadline and closing the recorder with the peer
+still up, which must end the call with exactly one cleanup.
 The peer pauses pictures for five seconds and resumes with an IDR. The
 test checks muted silence, resumed microphone input, speaker progress during
 the gap, loss and recovery of the live state, interruption, hang-up, cleanup
@@ -132,7 +179,9 @@ from a 20 ms send interval during five seconds of video and five seconds
 without new pictures. The allowed increase is 10 ms. It also checks
 interruption to microphone reopening under 100 ms and hang-up under one
 second. The fake peer bypasses the live network and codecs for audio.
-The separate SDK interop test covers encrypted media and Opus.
+The separate SDK interop test covers encrypted media and Opus. Its
+synthetic peer replies three times, each time only after decoding speech
+followed by 200 ms of quiet. This does not measure provider turn detection.
 
 ## Brick decoder measurement
 

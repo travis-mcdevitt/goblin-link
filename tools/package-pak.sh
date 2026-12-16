@@ -25,6 +25,7 @@ cp "$HERE/assets/hermes/LICENSE-hermes-agent.txt" "$OUT/assets/hermes/"
 cp "$HERE/pak.json" "$OUT/pak.json"
 VERSION="v$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/Cargo.toml" | head -1)"
 grep -q "\"version\": \"$VERSION\"" "$HERE/pak.json" || { echo "pak.json does not say version $VERSION (Cargo.toml)" >&2; exit 1; }
+python3 "$HERE/tools/release.py" notes > "$OUT/WHATS-NEW.txt"
 cp -r "$HERE/packaging/nextui-pak/commands.d" "$OUT/commands.d"
 # Platform adapters: goblind finds them at <exe>/../platforms.
 mkdir -p "$OUT/platforms"

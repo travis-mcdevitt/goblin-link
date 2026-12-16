@@ -253,6 +253,14 @@ fn run_sdl(opts: Options) -> Result<(), String> {
         }
         None => App::new(theme),
     };
+    if opts.live.is_some() {
+        if let Some(data) = std::env::var_os("GOBLIN_UPDATE_DIR") {
+            app.check_upgrade(
+                std::path::Path::new(&data),
+                std::env::var_os("GOBLIN_PRIOR_UI").is_some(),
+            );
+        }
+    }
     app.show_fps = opts.fps;
     app.fixed_clock = false;
     app.watch_system_volume = true;

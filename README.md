@@ -51,6 +51,9 @@ To update, install over the old folder and open the app once. Profiles and pairi
 kept, and so is **Connect when the handheld starts**, except after an update from v0.1.0:
 turn it on once more. It is off after a fresh install.
 
+On the update screen, **Ask Muse** opens a draft. Edit it and press **Start** to send,
+or press **B** on the update screen to dismiss it.
+
 ## Pair
 
 Open **Tools → Goblin Link**, press A, and choose your agent:

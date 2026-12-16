@@ -24,6 +24,10 @@ const ENDPOINT: &str = "/voice/calls/media-endpoint";
 const JOIN: &str = "/voice/calls/join";
 const END: &str = "/voice/end-call";
 const TICK: Duration = Duration::from_millis(20);
+// Recorder periods can deliver several 40 ms reads together. Allow up
+// to 160 ms, then drop the oldest samples rather than growing the delay.
+const CAPTURE_BLOCKS: usize = 4;
+const MAX_CAPTURE: usize = CAPTURE_BLOCKS * super::FRAME_SAMPLES;
 
 /// Observe the pairing file without reading or copying its secrets.
 #[derive(Clone, PartialEq, Eq)]
@@ -247,7 +251,7 @@ impl Request<'_> {
         if !(self.valid)() {
             return "pairing_changed".into();
         }
-        let (tx, mic) = mpsc::channel(2);
+        let (tx, mic) = mpsc::channel(CAPTURE_BLOCKS);
         let Ok(_mic) = Mic::start(self.platform, tx) else {
             return "No microphone".into();
         };
@@ -293,6 +297,30 @@ impl Duplex for Media {
     }
 }
 
+// One local summary even when hang-up cancels the pump mid-await. Keep
+// only counters, never samples, levels, identifiers or a timeline.
+#[derive(Default)]
+struct MicStats {
+    reads: u64,
+    sent: u64,
+    muted: u64,
+    echo: u64,
+    echo_ends: u64,
+    starved: u64,
+    signal: u64,
+    signal_after_echo: u64,
+}
+
+impl Drop for MicStats {
+    fn drop(&mut self) {
+        log::info!(
+            "RTC mic reads={} sent={} muted={} echo={} echo_ends={} starved={} signal={} signal_after_echo={}",
+            self.reads, self.sent, self.muted, self.echo, self.echo_ends, self.starved,
+            self.signal, self.signal_after_echo
+        );
+    }
+}
+
 async fn pump(
     mut media: impl Duplex,
     mut relay: Relay,
@@ -310,6 +338,8 @@ async fn pump(
     let mut input = VecDeque::new();
     let mut audio = Audio::default();
     let mut interrupt = 0;
+    let mut was_speaking = false;
+    let mut stats = MicStats::default();
     let mut last_picture = start;
     loop {
         let packet = tokio::select! {
@@ -336,21 +366,19 @@ async fn pump(
         if active.elapsed() >= IDLE_TIMEOUT {
             return "idle_timeout".into();
         }
-        let controls = *control.borrow_and_update();
+        let (controls, changed) = {
+            let state = control.borrow_and_update();
+            (*state, state.has_changed())
+        };
         if interrupt != controls.interrupt {
             interrupt = controls.interrupt;
             audio.barge(now);
             speaker.flush();
-            input.clear();
         }
-        while let Ok(bytes) = mic.try_recv() {
-            // arecord produces 40 ms. Keep only the freshest complete capture.
-            input.clear();
-            input.extend(
-                bytes
-                    .chunks_exact(2)
-                    .map(|v| i16::from_le_bytes([v[0], v[1]])),
-            );
+        for _ in 0..CAPTURE_BLOCKS {
+            let Ok(bytes) = mic.try_recv() else { break };
+            stats.reads += 1;
+            queue_capture(&mut input, &bytes);
         }
         if mic.is_closed() {
             return "Microphone stopped".into();
@@ -360,13 +388,27 @@ async fn pump(
             speaker.flush();
         }
         let speaking = audio.speaking(now);
-        let samples = mic_frame(&mut input, controls.muted || speaking);
-        if speaking || samples.iter().any(|s| s.unsigned_abs() > 1000) {
+        // Reads queued before unmute, interrupt or the end of the echo
+        // tail may still contain private speech or playback. Drain them
+        // as silence. Only fresh capture can start the next turn.
+        let gated = controls.muted || changed || speaking || was_speaking;
+        let starved = !gated && input.is_empty();
+        let samples = mic_frame(&mut input, gated);
+        let signal = !gated && samples.iter().any(|s| s.unsigned_abs() > 1000);
+        if speaking || signal {
             active = now;
         }
         if media.send(&samples, valid).await.is_none() {
             return "Media disconnected".into();
         }
+        stats.sent += 1;
+        stats.muted += u64::from(controls.muted);
+        stats.echo += u64::from(speaking);
+        stats.echo_ends += u64::from(was_speaking && !speaking);
+        stats.starved += u64::from(starved);
+        stats.signal += u64::from(signal);
+        stats.signal_after_echo += u64::from(signal && stats.echo_ends > 0);
+        was_speaking = speaking;
         let stale = last_picture.elapsed() >= VideoState::STALE_AFTER;
         if (relay.needs_key() || media.needs_keyframe() || stale)
             && media.request_keyframe().await.is_none()
@@ -412,6 +454,18 @@ impl Drop for Output {
             s.stop();
         }
     }
+}
+
+fn queue_capture(input: &mut VecDeque<i16>, bytes: &[u8]) {
+    // One read spans two RTP packets. An early next read must not erase
+    // the second half or any other unsent samples in the same burst.
+    let samples = bytes.chunks_exact(2);
+    if samples.len() > MAX_CAPTURE {
+        return;
+    }
+    let excess = (input.len() + samples.len()).saturating_sub(MAX_CAPTURE);
+    input.drain(..excess);
+    input.extend(samples.map(|v| i16::from_le_bytes([v[0], v[1]])));
 }
 
 fn mic_frame(input: &mut VecDeque<i16>, gated: bool) -> [i16; 480] {

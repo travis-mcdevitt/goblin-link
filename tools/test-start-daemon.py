@@ -186,3 +186,25 @@ assert c.starts() == 1
 c.close()
 
 print("start-daemon.sh: starts, keeps the same version, replaces another or a replaced binary, ignores a foreign pid, drops retired commands; on-boot.sh logs a daemon that answers late")
+
+# NextUI can replace the whole pak. Only a previous UI launch in the data
+# folder selected by the real launcher is evidence of the old native app.
+for data_name in ("goblin-link", "musegadget"):
+    c = Case()
+    try:
+        data = c.sdcard / ".userdata/tg5040" / data_name
+        data.mkdir(parents=True)
+        c.daemon(NEW)
+        shutil.copy(source / "packaging/nextui-pak/launch.sh", c.pak / "launch.sh")
+        write(c.pak / "bin/goblin-nextui-power", """#!/bin/sh
+printf '%s|%s' "$GOBLIN_UPDATE_DIR" "${GOBLIN_PRIOR_UI:-}" > "$RESULT"
+""")
+        result = c.tmp / "result"
+        env = dict(os.environ, PATH=c.path, SDCARD_PATH=str(c.sdcard), RESULT=str(result),
+                   GOBLIN_PRIOR_UI="stale")
+        for flag in ["", "1"]:
+            subprocess.run(["sh", c.pak / "launch.sh"], env=env, check=True, timeout=10)
+            assert result.read_text() == f"{data}|{flag}", result.read_text()
+    finally:
+        c.close()
+print("Update detection uses the active data folder before the UI log is opened")

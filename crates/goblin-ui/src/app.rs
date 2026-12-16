@@ -17,6 +17,7 @@ use crate::data::{ConsentKind, DataProvider, MockProvider, MAIN_CHAT};
 
 mod commands;
 mod screens;
+mod upgrade;
 
 /// A screen in the router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +76,7 @@ enum Overlay {
     Pairing,
     /// First run: nothing is paired yet. A starts pairing the profile in use.
     Welcome,
+    Upgrade,
     /// The buttons for where the owner is (Select), listed in `App::controls`.
     Controls,
     /// Something Muse built, named in `App::sheet_build`: approve or turn down one that is
@@ -284,6 +286,8 @@ pub struct App {
     answers_shown: Option<(goblin_ipc::types::RequestView, u64)>,
     /// The first-run card has been shown (or was not needed) this session.
     welcomed: bool,
+    upgrade: Option<upgrade::Notice>,
+    upgrade_draft: Option<(String, u64)>,
     /// What the controls sheet lists.
     controls: Vec<(Button, &'static str)>,
     /// The row of the chat list the controls were opened over, to go back to.
@@ -416,6 +420,8 @@ impl App {
             card_seen: None,
             answers_shown: None,
             welcomed: false,
+            upgrade: None,
+            upgrade_draft: None,
             controls: Vec::new(),
             controls_over_list: None,
             controls_over_commands: false,
@@ -789,6 +795,7 @@ impl App {
             }
             changed = true;
         }
+        changed |= self.discard_stale_upgrade_draft();
         if std::mem::take(&mut self.want_older) && self.data.load_older() {
             changed = true;
         }
@@ -898,9 +905,10 @@ impl App {
                 }
             }
         }
+        changed |= self.offer_upgrade();
         // There is no inbox to read: with the app open, what arrived has been seen (which
         // also lets the lights rest).
-        if self.data.unseen_notices() {
+        if !matches!(self.overlay, Overlay::Upgrade) && self.data.unseen_notices() {
             self.data.mark_notices_seen();
             changed = true;
         }
@@ -1676,6 +1684,7 @@ impl App {
                     }
                 }
             }
+            Overlay::Upgrade => self.handle_upgrade(ev),
             Overlay::Welcome => {
                 if ev.just_pressed(Button::B) {
                     self.overlay = Overlay::None;
@@ -1983,6 +1992,9 @@ impl App {
             return;
         }
         type_key(&mut self.kb, &mut self.composer, ev);
+        if self.renaming.is_none() && self.composer.is_empty() {
+            self.upgrade_draft = None;
+        }
     }
 
     /// Opens the command sheet. While a reply is under way, stopping it is what is most
@@ -2124,11 +2136,18 @@ impl App {
     }
 
     fn send_composer(&mut self, ui: &mut Ui) {
-        if self.composer.trim().is_empty() {
+        if self.discard_stale_upgrade_draft() || self.composer.trim().is_empty() {
+            return;
+        }
+        if self.upgrade_draft.is_some()
+            && (self.data.active_chat() != MAIN_CHAT || self.waiting_request().is_some())
+        {
             return;
         }
         let text = std::mem::take(&mut self.composer);
-        if !self.send_text(&text, ui) {
+        if self.send_text(&text, ui) {
+            self.upgrade_draft = None;
+        } else {
             self.composer = text; // keep what the user typed so they can retry
         }
     }
@@ -2302,6 +2321,7 @@ impl App {
                 // Whatever is open belongs to the profile being left.
                 self.keyboard_open = false;
                 self.composer.clear();
+                self.upgrade_draft = None;
                 self.data.switch_profile(&name).map(|()| {
                     self.show_toast(ToastKind::Info, "Switching profile", &name);
                     self.open_chat(MAIN_CHAT);
@@ -2775,6 +2795,16 @@ impl App {
         // Whatever card this frame draws is the one that can be answered after it.
         self.card_shown = None;
         self.sheet_shown = None;
+        if matches!(self.overlay, Overlay::Upgrade) {
+            self.dirty = false;
+            self.card_seen = None;
+            let bounds = Rect::new(0., 0., canvas.width() as f32, canvas.height() as f32);
+            let theme = self.theme.clone();
+            let mut p = Painter::new(canvas, ui, &theme, now_ms);
+            p.clear_page();
+            self.draw_upgrade(&mut p, bounds);
+            return;
+        }
         self.draw_frame(canvas, ui, now_ms);
         // A card that was not drawn is off the screen: when it is back, its answers have
         // their first moment again.
@@ -2833,6 +2863,20 @@ impl App {
         // dispatch while the borrow-held Painter is alive. Live re-theming takes effect next
         // frame, which is imperceptible.
         let theme = self.theme.clone();
+        #[cfg(feature = "live-video")]
+        let (theme, showing_video) = {
+            // Use the existing CPU or GPU page clear. Never recolour an
+            // overlay, the avatar fallback, or the owner's saved theme.
+            let picture = self.video_frame();
+            let mut theme = theme;
+            if let Some([r, g, b]) = picture.as_ref().and_then(|frame| frame.matte) {
+                theme.pal.page = Color::rgb(r, g, b);
+            }
+            self.video_on_screen = picture.is_some();
+            (theme, self.video_on_screen)
+        };
+        #[cfg(not(feature = "live-video"))]
+        let showing_video = false;
         let prof0 = std::time::Instant::now();
         let mut p = Painter::new(canvas, ui, &theme, now_ms);
         p.clear_page();
@@ -2907,14 +2951,6 @@ impl App {
             .as_ref()
             .or_else(|| hermes.then(|| hermes_face(self.theme.mode)).flatten());
         let settings_items = screens::SettingsTab::ALL.map(|t| t.item());
-        #[cfg(feature = "live-video")]
-        let showing_video = self.video_frame().is_some();
-        #[cfg(feature = "live-video")]
-        {
-            self.video_on_screen = showing_video;
-        }
-        #[cfg(not(feature = "live-video"))]
-        let showing_video = false;
         let header = Header {
             back_title: side_title.as_deref(),
             // Only Settings has pages to turn.
@@ -2950,7 +2986,7 @@ impl App {
             }),
             name: &agent_name,
             state_caption: if on_chat { state_caption } else { "" },
-            fade: on_chat,
+            fade: on_chat && !showing_video,
             link: dev.link,
             battery: dev.battery,
             charging: dev.charging,
@@ -3273,6 +3309,7 @@ impl App {
 
     fn render_overlay(&mut self, p: &mut Painter, bounds: Rect) {
         match &self.overlay {
+            Overlay::Upgrade => {} // Already drawn in place of the chat.
             Overlay::None => {
                 if self.keyboard_open && self.active() == Screen::Chat {
                     let kbh = p.keyboard_height();
@@ -4790,7 +4827,22 @@ mod note_input_tests {
         fn take_self_sent_result(&mut self) -> Option<crate::data::NoteEnd> {
             self.ends.borrow_mut().pop()
         }
+        #[cfg(feature = "live-video")]
+        fn call_start(&mut self) -> Result<(), String> {
+            self.mock.call_start()
+        }
+        #[cfg(feature = "live-video")]
+        fn call(&self) -> Option<crate::data::CallView> {
+            self.mock.call()
+        }
+        #[cfg(feature = "live-video")]
+        fn video_frame(&self) -> Option<std::sync::Arc<crate::live_video::Frame>> {
+            self.mock
+                .call()
+                .map(|_| crate::live_video::Frame::synthetic_picture())
+        }
         fn call_end(&mut self) {
+            self.mock.call_end();
             self.log.borrow_mut().push("call");
         }
         fn shutdown_daemon(&mut self) {
@@ -4835,6 +4887,32 @@ mod note_input_tests {
             ui,
         );
         app.render(canvas, ui, 1000);
+    }
+
+    #[test]
+    #[cfg(feature = "live-video")]
+    fn video_matte_only_clears_the_visible_picture_background() {
+        let (mut app, _, mut ui) = app();
+        let mut canvas = Canvas::new(1024, 768);
+        let page = app.theme.pal.page;
+        app.data.call_start().unwrap();
+        let rgb = app.video_frame().unwrap().rgb();
+        let matte = Color::rgb(rgb[0], rgb[1], rgb[2]);
+        assert_ne!(page, matte);
+        app.render(&mut canvas, &mut ui, 100);
+        assert_eq!(canvas.get(10, 384), matte);
+        assert_eq!(canvas.get(1014, 384), matte);
+        for (keyboard, expected) in [(false, matte), (true, page), (false, matte)] {
+            app.keyboard_open = keyboard;
+            ui.sprites.begin(true, app.sprite_salt());
+            app.render(&mut canvas, &mut ui, 200);
+            assert_eq!(ui.sprites.clear, Some(expected));
+            assert_eq!(app.theme.pal.page, page);
+        }
+        app.data.call_end();
+        ui.sprites.begin(true, app.sprite_salt());
+        app.render(&mut canvas, &mut ui, 300);
+        assert_eq!(ui.sprites.clear, Some(page));
     }
 
     #[test]

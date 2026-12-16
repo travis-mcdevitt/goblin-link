@@ -2,19 +2,21 @@
 """The release workflow's decisions, kept here so they can be tested without GitHub.
 
   release.py check <dev|stable> <commit> <facts dir> [--on-main] [--contains-main]
-      Refuse, or print the version, tag, notes and CI run as GitHub step outputs. The
+      Refuse, or print the version, tag, notes digest and CI run as GitHub step outputs. The
       facts directory holds what the workflow fetched: main/Cargo.toml, main/pak.json,
-      commit/Cargo.toml, commit/pak.json, tags.txt (one per line), ci-runs.json (GitHub's
+      commit/Cargo.toml, commit/pak.json, commit/RELEASE-NOTES.txt (dev), tags.txt (one per line), ci-runs.json (GitHub's
       runs of ci.yml for the commit) and environment.json (the `release` environment, or
       {} when there is none).
   release.py stamp <version>
       Write a version into this checkout's Cargo.toml, Cargo.lock and pak.json.
+  release.py notes
+      Print the tagged notes for this checkout's package.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import secrets
 import sys
 import tomllib
 
@@ -109,11 +111,29 @@ def guarded(environment):
 def next_dev(stable, tags):
     """<stable>-dev.N, N one more than the highest such tag.
 
-    The current stable version, not the next one: the Pak Store reads -dev.N as a fourth
-    number, so this sorts below the next release, which testers are then offered."""
+    Keep the current stable base so older stores treating N as a fourth
+    number still offer the next stable release."""
     dev = re.compile(re.escape(f"v{stable}-dev.") + r"(0|[1-9][0-9]*)")
     numbers = [int(m.group(1)) for m in map(dev.fullmatch, tags) if m]
     return f"{stable}-dev.{max(numbers, default=0) + 1}"
+
+
+def note_body(entry):
+    if not isinstance(entry, str) or not entry.strip() or len(entry.encode()) > 2048:
+        raise Refusal("release notes must contain 1 to 2048 bytes")
+    if any(not c.isprintable() and c != "\n" for c in entry):
+        raise Refusal("release notes contain control characters")
+    return entry.strip()
+
+
+def tagged(version, entry):
+    return f"Goblin Link v{version}\n\n{note_body(entry)}\n"
+
+
+def packaged_notes(root):
+    data = pak((root / "pak.json").read_text(encoding="utf-8"))
+    tag = data["version"]
+    return tagged(tag.removeprefix("v"), data.get("changelog", {}).get(tag))
 
 
 def plan(channel, commit, facts, on_main, contains_main, repo):
@@ -125,8 +145,6 @@ def plan(channel, commit, facts, on_main, contains_main, repo):
     guarded(facts["environment"])
     tags = set(facts["tags"])
     ci_run = ci_passed(facts["ci_runs"], commit, repo, channel)
-    plugin = (f"The Hermes plugin that matches is `hermes-plugin/` from that commit: "
-              f"https://github.com/{repo}/tree/{commit}/hermes-plugin")
     if channel == "dev":
         if not on_main:
             raise Refusal(f"{commit} is not on main")
@@ -134,9 +152,7 @@ def plan(channel, commit, facts, on_main, contains_main, repo):
         if f"v{stable}" not in tags:
             raise Refusal(f"main names v{stable}, which has not been released")
         version = next_dev(stable, tags)
-        notes = (f"A development build of {commit} from main, for testers. The Pak Store "
-                 f"does not offer it, and offers the next release over it.\n\n{plugin}\n")
-        return version, notes, ci_run
+        return version, tagged(version, facts.get("dev_notes")), ci_run
     if channel == "stable":
         if not contains_main:
             raise Refusal(f"{commit} does not contain main's latest commit: update the PR")
@@ -150,16 +166,14 @@ def plan(channel, commit, facts, on_main, contains_main, repo):
         entry = changelog.get(f"v{version}") if isinstance(changelog, dict) else None
         if not isinstance(entry, str) or not entry.strip():
             raise Refusal(f"pak.json has no changelog entry for v{version}")
-        notes = f"{entry.strip()}\n\nBuilt from {commit}. {plugin}\n"
-        return version, notes, ci_run
+        return version, tagged(version, entry), ci_run
     raise Refusal(f"unknown channel {channel!r}")
 
 
 def outputs(version, notes, ci_run):
-    """GitHub step outputs; the delimiter is random so the notes cannot end the block."""
-    delimiter = f"EOF_{secrets.token_hex(16)}"
-    return (f"version={version}\ntag=v{version}\nci_run={ci_run}\n"
-            f"notes<<{delimiter}\n{notes}{delimiter}\n")
+    # Only a digest crosses job boundaries. Publish checks the exact bytes in the zip.
+    digest = hashlib.sha256(notes.encode()).hexdigest()
+    return f"version={version}\ntag=v{version}\nci_run={ci_run}\nnotes_sha256={digest}\n"
 
 
 def error(message):
@@ -203,6 +217,9 @@ def stamp(root, version):
 
     data = pak(pak_json.read_text(encoding="utf-8"))
     data["version"] = f"v{version}"
+    if "-dev." in version:
+        entry = (root / "RELEASE-NOTES.txt").read_text(encoding="utf-8")
+        data.setdefault("changelog", {})[data["version"]] = note_body(entry)
     cargo_toml.write_text(text, encoding="utf-8")
     cargo_lock.write_text(new_lock, encoding="utf-8")
     pak_json.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -217,6 +234,7 @@ def read_facts(folder):
     except ValueError as e:
         raise Refusal(f"what GitHub said is not JSON: {e}") from None
     return {
+        "dev_notes": text("commit/RELEASE-NOTES.txt") if (folder / "commit/RELEASE-NOTES.txt").is_file() else None,
         "main_cargo": text("main/Cargo.toml"), "main_pak": text("main/pak.json"),
         "commit_cargo": text("commit/Cargo.toml"), "commit_pak": text("commit/pak.json"),
         "tags": text("tags.txt").split(), "ci_runs": ci_runs, "environment": environment,
@@ -233,6 +251,8 @@ def main(args):
                           "--on-main" in flags, "--contains-main" in flags,
                           os.environ.get("GITHUB_REPOSITORY", ""))
             sys.stdout.write(outputs(*result))
+        elif args == ["notes"]:
+            sys.stdout.write(packaged_notes(Path(__file__).resolve().parent.parent))
         elif len(args) == 2 and args[0] == "stamp":
             stamp(Path(__file__).resolve().parent.parent, args[1])
         else:

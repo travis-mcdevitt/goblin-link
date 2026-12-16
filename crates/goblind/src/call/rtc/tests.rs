@@ -97,6 +97,79 @@ async fn cleanup_is_once_and_fallback_requires_ack() {
 }
 
 #[test]
+fn capture_keeps_unsent_halves_in_order_and_bounds_delay() {
+    let mut pcm = VecDeque::new();
+    let block = |v: i16| {
+        [
+            v.to_le_bytes().repeat(480),
+            (v + 1).to_le_bytes().repeat(480),
+        ]
+        .concat()
+    };
+    queue_capture(&mut pcm, &block(1));
+    assert_eq!(mic_frame(&mut pcm, false), [1; 480]);
+    for n in [3, 5, 7] {
+        queue_capture(&mut pcm, &block(n));
+    }
+    for n in 2..=8 {
+        assert_eq!(mic_frame(&mut pcm, false), [n; 480]);
+    }
+    assert_eq!(mic_frame(&mut pcm, false), [0; 480]);
+    for n in [1, 3, 5, 7, 9] {
+        queue_capture(&mut pcm, &block(n));
+    }
+    assert_eq!(pcm.len(), MAX_CAPTURE);
+    assert_eq!(mic_frame(&mut pcm, false), [3; 480]);
+    assert_eq!(mic_frame(&mut pcm, true), [0; 480]);
+    assert!(pcm.is_empty());
+    assert_eq!(mic_frame(&mut pcm, false), [0; 480]);
+}
+
+#[test]
+fn continuous_quiet_playout_does_not_extend_the_echo_gate() {
+    let mut audio = Audio::default();
+    let start = Instant::now();
+    // Keep the two-frame playout reserve full. Use a synthetic voiced
+    // waveform, then uninterrupted nonzero packets with occasional peaks.
+    let voice = (0..480)
+        .map(|i| ((i as f32 * 0.06).sin() * 5000.) as i16)
+        .collect::<Vec<_>>();
+    let quiet = |i| match i % 3 {
+        0 => vec![45; 480],
+        1 => vec![300; 480], // exactly at the RMS threshold
+        _ => {
+            let mut noise = vec![100; 480];
+            noise[100] = -5000; // a peak alone is not audible speech
+            noise
+        }
+    };
+    for i in 0..2 {
+        audio.push(quiet(i), start);
+    }
+    for i in 0..120 {
+        let now = start + i * TICK;
+        let incoming = if (8..18).contains(&i) || i == 78 {
+            voice.clone()
+        } else {
+            quiet(i)
+        };
+        audio.push(incoming, now);
+        let played = audio.next(now);
+        assert_eq!(played.len(), 960);
+        // Speech reaches the speaker two ticks after arrival. Each final
+        // voiced frame covers its own 20 ms plus the 300 ms echo tail.
+        let voiced = (10..20).contains(&i) || i == 80;
+        assert_eq!(pcm_rms(&played) > AUDIBLE_RMS, voiced);
+        let gated = (10..35).contains(&i) || (80..96).contains(&i);
+        assert_eq!(audio.speaking(now), gated, "tick {i}");
+        if i == 19 || i == 80 {
+            assert!(audio.speaking(now + Duration::from_millis(319)));
+            assert!(!audio.speaking(now + Duration::from_millis(320)));
+        }
+    }
+}
+
+#[test]
 fn silence_barge_and_playout_are_bounded() {
     let mut audio = Audio::default();
     let now = Instant::now();
@@ -218,7 +291,6 @@ async fn dial_can_be_muted_or_cancelled_before_noise_is_ready() {
 
 struct SyntheticPeer {
     events: mpsc::Receiver<Event>,
-    mic: mpsc::Sender<Vec<u8>>,
     sent: mpsc::Sender<bool>,
 }
 impl Duplex for SyntheticPeer {
@@ -232,10 +304,6 @@ impl Duplex for SyntheticPeer {
     ) -> Option<()> {
         assert!(valid());
         self.sent.try_send(samples.iter().any(|s| *s != 0)).unwrap();
-        // Keep the synthetic microphone loud, even while it is locally gated.
-        self.mic
-            .try_send(5000i16.to_le_bytes().repeat(960))
-            .unwrap();
         Some(())
     }
     fn needs_keyframe(&self) -> bool {
@@ -273,6 +341,15 @@ fn recording_speaker(output: &std::path::Path) -> Output {
 
 #[tokio::test]
 async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() {
+    exercise_audio(false).await;
+}
+
+#[tokio::test]
+async fn recorder_eof_after_reply_ends_media_and_cleans_up_once() {
+    exercise_audio(true).await;
+}
+
+async fn exercise_audio(recorder_eof: bool) {
     use tokio::{io::AsyncWriteExt, net::UnixStream};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("video.sock");
@@ -297,14 +374,10 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         valid: &|| true,
         limit: Duration::from_secs(1),
     };
-    let (mic_tx, mic) = mpsc::channel(2);
+    let (mic_tx, mic) = mpsc::channel(CAPTURE_BLOCKS);
     let (sent, mut outgoing) = mpsc::channel(32);
     let (inbound, events) = mpsc::channel(32);
-    let peer = SyntheticPeer {
-        events,
-        mic: mic_tx,
-        sent,
-    };
+    let peer = SyntheticPeer { events, sent };
     let session = call.drive(
         &mut cmds,
         false,
@@ -314,6 +387,11 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         },
     );
     let controls = async {
+        let capture = |sample: i16| {
+            mic_tx
+                .try_send(sample.to_le_bytes().repeat(super::super::FRAME_SAMPLES))
+                .unwrap();
+        };
         // The display is connected and never reads. Fill its entire byte budget.
         for _ in 0..6 {
             inbound
@@ -325,13 +403,22 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
                 .unwrap();
         }
         assert_eq!(outgoing.recv().await, Some(false));
+        capture(5000);
         assert_eq!(outgoing.recv().await, Some(true));
         tx.send(CallCmd::Mute(true)).await.unwrap();
         for _ in 0..3 {
             assert_eq!(outgoing.recv().await, Some(false));
         }
         drop(display);
+        // The recorder finished a burst while muted, before the next tick.
+        // Nothing from it can survive unmute, even if it filled the channel.
+        for _ in 0..CAPTURE_BLOCKS {
+            capture(7000);
+        }
         tx.send(CallCmd::Mute(false)).await.unwrap();
+        assert_eq!(outgoing.recv().await, Some(false));
+        assert_eq!(outgoing.recv().await, Some(false));
+        capture(5000);
         assert_eq!(outgoing.recv().await, Some(true));
         for _ in 0..20 {
             inbound.send(Event::Audio(vec![5000; 480])).await.unwrap();
@@ -339,9 +426,16 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         while !output.metadata().is_ok_and(|m| m.len() >= 960) {
             assert_eq!(outgoing.recv().await, Some(false));
         }
+        // Discard queued speaker echo on interrupt, too.
+        for _ in 0..CAPTURE_BLOCKS {
+            capture(8000);
+        }
         let barge = Instant::now();
         tx.send(CallCmd::BargeIn).await.unwrap();
-        while outgoing.recv().await == Some(false) {}
+        assert_eq!(outgoing.recv().await, Some(false));
+        capture(5000);
+        capture(5000);
+        assert_eq!(outgoing.recv().await, Some(true));
         assert!(barge.elapsed() < Duration::from_millis(100));
         let after = output.metadata().unwrap().len();
         for _ in 0..3 {
@@ -349,7 +443,12 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         }
         assert_eq!(after, output.metadata().unwrap().len());
         let end = Instant::now();
-        tx.send(CallCmd::End).await.unwrap();
+        if recorder_eof {
+            // EOF closes the capture channel while the peer is still up.
+            drop(mic_tx);
+        } else {
+            tx.send(CallCmd::End).await.unwrap();
+        }
         end
     };
     let (reason, end) = timeout(Duration::from_secs(3), async {
@@ -357,7 +456,13 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
     })
     .await
     .unwrap();
-    assert_eq!(reason.as_deref(), Some("local_end"));
+    let expected = if recorder_eof {
+        "Microphone stopped"
+    } else {
+        "local_end"
+    };
+    assert_eq!(reason.as_deref(), Some(expected));
+    assert!(outgoing.is_closed());
     assert!(end.elapsed() < Duration::from_secs(1));
     assert_eq!(*signal.calls.lock().unwrap(), [ENDPOINT, JOIN, END]);
 }

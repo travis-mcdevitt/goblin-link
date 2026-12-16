@@ -36,7 +36,7 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
-      notes: ${{ steps.plan.outputs.notes }}
+      notes_sha256: ${{ steps.plan.outputs.notes_sha256 }}
     steps:
       # main's history and every tag: they place the commit and number dev builds. The rules
       # run from main's copy of tools/release.py; the commit being released is only read.
@@ -65,6 +65,9 @@ jobs:
             git show "origin/main:$file" > "$facts/main/$file"
             git show "$COMMIT:$file" > "$facts/commit/$file"
           done
+          if [ "$CHANNEL" = dev ]; then
+            git show "$COMMIT:RELEASE-NOTES.txt" > "$facts/commit/RELEASE-NOTES.txt"
+          fi
           git tag -l > "$facts/tags.txt"
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$COMMIT&per_page=100" \
             > "$facts/ci-runs.json"
@@ -114,11 +117,10 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         # Only this job's copy changes, so Settings shows the dev version and main does not.
-        # The version is main's stable version plus -dev.N: the Pak Store reads -dev.N as a
-        # fourth number, so v0.1.1-dev.2 sorts above v0.1.1 and below v0.1.2, and testers are
-        # offered the next stable release over it (docs/building.md).
         run: python3 tools/release.py stamp "$VERSION"
       - name: Build
+        env:
+          GOBLIN_CHANNEL: ${{ inputs.channel }}
         run: tools/ci-build-pak.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -149,7 +151,7 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           COMMIT: ${{ inputs.commit }}
           TAG: ${{ needs.plan.outputs.tag }}
-          NOTES: ${{ needs.plan.outputs.notes }}
+          NOTES_SHA256: ${{ needs.plan.outputs.notes_sha256 }}
         run: |
           cd "$RUNNER_TEMP/pak"
           # The store builds its download link from pak.json's version, so the zip must name
@@ -157,6 +159,8 @@ jobs:
           if ! unzip -p Goblin.Link.pak.zip pak.json | jq -e --arg tag "$TAG" '.version == $tag' >/dev/null; then
             echo "::error::The zip's pak.json does not name $TAG."; exit 1
           fi
+          unzip -p Goblin.Link.pak.zip WHATS-NEW.txt > WHATS-NEW.txt
+          printf '%s  WHATS-NEW.txt\n' "$NOTES_SHA256" | sha256sum -c -
           # main may have moved while the run waited: a dev commit must still be on it, and a
           # stable one must still contain all of it.
           if [ "$CHANNEL" = dev ]; then field=ahead_by; else field=behind_by; fi
@@ -174,4 +178,4 @@ jobs:
           # store keep pointing at the stable release.
           if [ "$CHANNEL" = dev ]; then set -- --prerelease --latest=false; else set -- --latest; fi
           gh release create "$TAG" Goblin.Link.pak.zip Goblin.Link.pak.zip.sha256 \
-            --target "$COMMIT" --title "Goblin Link $TAG" --notes "$NOTES" --generate-notes "$@"
+            --target "$COMMIT" --title "Goblin Link $TAG" --notes-file WHATS-NEW.txt "$@"

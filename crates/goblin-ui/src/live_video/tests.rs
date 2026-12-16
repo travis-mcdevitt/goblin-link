@@ -8,6 +8,19 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 mod pattern;
 use pattern::{generate, FFMPEG};
 
+impl Frame {
+    pub(crate) fn synthetic_picture() -> Arc<Self> {
+        let mut picture = Frame {
+            w: 2,
+            h: 2,
+            yuv: vec![140, 140, 140, 140, 96, 164],
+            matte: None,
+        };
+        picture.matte = matte::Matte::default().update(&picture);
+        Arc::new(picture)
+    }
+}
+
 #[test]
 fn buffered_pictures_cannot_override_source_loss() {
     let (tx, view) = watch::channel(View::Starting);
@@ -17,13 +30,7 @@ fn buffered_pictures_cannot_override_source_loss() {
         shown: View::Starting,
         source_lost: false,
     };
-    let picture = || {
-        View::Live(Arc::new(Frame {
-            w: 2,
-            h: 2,
-            yuv: vec![0; 6],
-        }))
-    };
+    let picture = || View::Live(Frame::synthetic_picture());
     tx.send_replace(picture());
     assert!(receiver.changed() && receiver.frame().is_some());
     receiver.observe(Some(VideoState::Unavailable));
@@ -224,7 +231,9 @@ async fn real_decode_gap_and_resize() {
         panic!("no frame")
     };
     assert_eq!(frame.size(), (448, 768));
-    assert!(frame.rgb()[0] > 245);
+    let rgb = frame.rgb();
+    assert!(rgb[0] > 245);
+    assert_eq!(frame.matte.unwrap(), rgb[..3]);
     // Repeated probes may each acknowledge another decoded keyframe.
     // The original input deadline still covers all of them.
     loop {
@@ -393,4 +402,41 @@ fn sdl_smoke() {
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn decoder_is_reaped_when_the_call_runtime_exits() {
+    // The display has its own current-thread runtime. After hang-up there
+    // may never be another child or another poll to collect this one.
+    let (_dir, decoder) = fixture(r#"echo $$ > "$0.pid"; exec sleep 20"#);
+    let marker = decoder.path.with_extension("pid");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pid = rt.block_on(async {
+        let _stream = decoder.start(Size(448, 768)).unwrap();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    assert!(Path::new("/proc").join(pid.to_string()).exists());
+                    return pid;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    });
+    drop(rt);
+    let child = Path::new("/proc").join(pid.to_string());
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while child.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!child.exists(), "decoder still present after runtime exit");
 }

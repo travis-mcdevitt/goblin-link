@@ -89,6 +89,10 @@ mod pattern;
 #[tokio::test]
 #[ignore = "requires the live-video UI, SDL and FFmpeg under target/live-sim"]
 async fn native_call() {
+    let _ = env_logger::Builder::new()
+        .filter_module("goblind::call::rtc", log::LevelFilter::Info)
+        .is_test(true)
+        .try_init();
     timeout(Duration::from_secs(30), exercise())
         .await
         .expect("native call timed out");
@@ -191,14 +195,10 @@ async fn exercise() {
         valid: &|| true,
         limit: Duration::from_secs(1),
     };
-    let (mic_tx, mic) = mpsc::channel(2);
+    let (mic_tx, mic) = mpsc::channel(CAPTURE_BLOCKS);
     let (sent, outgoing) = mpsc::channel(8);
     let (inbound, events) = mpsc::channel(8);
-    let peer = SyntheticPeer {
-        events,
-        mic: mic_tx,
-        sent,
-    };
+    let peer = SyntheticPeer { events, sent };
     let observer = &*fixture;
     let session = call.drive(
         &mut cmds,
@@ -208,7 +208,7 @@ async fn exercise() {
             Some(pump(peer, relay, control, mic, speaker, observer, &|| true).await)
         },
     );
-    let controls = drive_controls(&mut input, &sink, &frames, inbound, outgoing);
+    let controls = drive_controls(&mut input, &sink, &frames, inbound, outgoing, mic_tx);
     let (reason, (end, last_sent)) = tokio::join!(session, controls);
     assert_eq!(reason.as_deref(), Some("local_end"));
     println!("F2 to media stop: {:?}", end.elapsed());
@@ -275,6 +275,7 @@ async fn drive_controls(
     frames: &[Vec<u8>],
     inbound: mpsc::Sender<Event>,
     mut outgoing: mpsc::Receiver<bool>,
+    capture: mpsc::Sender<Vec<u8>>,
 ) -> (Instant, Instant) {
     let mut last = Instant::now();
     let mut last_sent = None;
@@ -284,6 +285,13 @@ async fn drive_controls(
     let mut interrupted = None;
     let mut bytes_at_gap = 0;
     let mut after_flush = None;
+    let mut followups = [0; 2];
+    let (mut voiced, mut quiet) = (0, 0);
+    let mut responses = Vec::new();
+    let mut reply_until = 0;
+    let voice: Vec<_> = (0..960)
+        .flat_map(|i| (((i as f32 * 0.05).sin() * 7000.0) as i16).to_le_bytes())
+        .collect();
     while let Some(audible) = outgoing.recv().await {
         let now = Instant::now();
         let interval = now.duration_since(last);
@@ -308,14 +316,79 @@ async fn drive_controls(
                 .await
                 .unwrap();
         }
-        if tick >= 125 {
-            inbound.send(Event::Audio(vec![5000; 480])).await.unwrap();
+        // Exercise mute first. Then the peer must actually hear a phrase
+        // and 200 ms of quiet before it will answer. No clock-only replies.
+        if tick >= 76 && responses.len() < 3 {
+            if audible {
+                voiced += 1;
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+            if quiet == 10 && std::mem::take(&mut voiced) >= 35 {
+                responses.push(tick);
+                reply_until = if responses.len() == 3 {
+                    usize::MAX
+                } else {
+                    tick + 48
+                };
+            }
         }
+        // The first turn has regular 40 ms reads. Model a recorder delivering
+        // three complete reads together after playback starts. Speech at
+        // the mic during a reply represents speaker echo and must be gated.
+        let replying = tick < reply_until;
+        // The second follow-up starts on the first recorder burst after
+        // the 320 ms echo gate and the discard of pre-transition samples.
+        let talking = matches!(tick, 0..=113 | 210..=245 | 324..=359);
+        let blocks = if (126..750).contains(&tick) { 3 } else { 1 };
+        // An open but starved capture pipe after the first reply is
+        // distinct from EOF. The send clock must keep running in silence.
+        let starved = (174..210).contains(&tick);
+        if !starved && tick % (2 * blocks) == 0 {
+            for _ in 0..blocks {
+                let block = if talking || replying {
+                    voice.clone()
+                } else {
+                    vec![0; 1920]
+                };
+                capture.try_send(block).unwrap();
+            }
+        }
+        // Quiet packets continue between the three assistant replies.
+        let level = if replying {
+            5000 + responses.len() as i16 * 500
+        } else {
+            45
+        };
+        inbound.send(Event::Audio(vec![level; 480])).await.unwrap();
         match tick {
-            30..=74 | 108..=124 => assert!(audible),
-            75 | 100 => writeln!(input, "f1").unwrap(),
-            83..=99 | 135..=499 => assert!(!audible),
-            500 => bytes_at_gap = sink.metadata().unwrap().len(),
+            20..=39 | 76..=114 => assert!(audible),
+            40 | 65 => writeln!(input, "f1").unwrap(),
+            48..=64 | 115..=123 | 135..=210 | 267..=324 | 381..=499 => assert!(!audible),
+            211..=246 => followups[0] += usize::from(audible),
+            325..=360 => followups[1] += usize::from(audible),
+            247..=257 | 361..=371 => assert!(!audible),
+            372 => {
+                println!("Follow-up speech delivered (20 ms frames out of 36 each): {followups:?}");
+                assert_eq!(followups, [36, 36]);
+                assert_eq!(responses, [124, 256, 370]);
+                println!("Speech-triggered replies at ticks {responses:?}");
+            }
+            500 => {
+                let played = std::fs::read(sink).unwrap();
+                bytes_at_gap = played.len() as u64;
+                for level in [5500i16, 6000, 6500] {
+                    let count = played
+                        .chunks_exact(2)
+                        .filter(|sample| *sample == level.to_le_bytes())
+                        .count();
+                    assert!(
+                        count >= 40 * 480,
+                        "missing reply at speaker: {level}, {count}"
+                    );
+                }
+            }
             749 => {
                 let bytes = sink.metadata().unwrap().len() - bytes_at_gap;
                 assert!(bytes >= 247 * 960, "speaker stalled during gap: {bytes}");
