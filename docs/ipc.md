@@ -200,10 +200,13 @@ speaks first on a call; default off), `voice.speak_replies` (`voice_only|never`;
 `never`: voice notes are speech-to-text, `voice_only` = voice-to-voice), `leds.mode`
 (`off|presence|presence_dim`), `leds.never_touch`, `haptics.enabled`.
 
-One key is kept by each profile, in `<profile>/settings.json`, and is read and set with the
+Two keys are kept by each profile, in `<profile>/settings.json`, and are read and set with the
 others: `hermes.show_steps` (default on: what a Hermes is doing is shown in the chat while it
-works). After a `profile.rename` of the profile being served, or a `profile.switch`, and until
-the daemon starts again, a `settings.set` that names it is refused (`busy`, "profile switch in
+works) and `hermes.pinned` (the commands and skills pinned in the command sheet: an array of at
+most 300 names without their slash, each once, in the order shown; `null`, the default, until
+the owner changes it, and the app then shows its own few). A pinned name that Hermes does not
+offer is kept and not shown. After a `profile.rename` of the profile being served, or a `profile.switch`, and until
+the daemon starts again, a `settings.set` that names either is refused (`busy`, "profile switch in
 progress").
 
 The legacy `voice.speak_replies` value `always` is accepted as an alias for `voice_only`

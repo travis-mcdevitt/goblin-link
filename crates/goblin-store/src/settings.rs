@@ -162,17 +162,53 @@ pub struct ProfileSettings {
     /// `hermes.show_steps`: what a Hermes is doing is shown in the chat while it works.
     #[serde(rename = "hermes.show_steps")]
     pub show_steps: bool,
+    /// `hermes.pinned`: the commands and skills the owner pinned, without their slash, in the
+    /// order they were pinned. `None` until the owner changes what is pinned: an empty list
+    /// is one they emptied.
+    #[serde(rename = "hermes.pinned", deserialize_with = "pinned")]
+    pub pinned: Option<Vec<String>>,
 }
 
 impl Default for ProfileSettings {
     fn default() -> Self {
-        Self { show_steps: true }
+        Self {
+            show_steps: true,
+            pinned: None,
+        }
     }
+}
+
+/// The most commands a Hermes is heard to offer (`hermes_link::MAX_COMMANDS`): all of them
+/// can be pinned.
+const MAX_PINNED: usize = 300;
+
+/// Reads `hermes.pinned`: each name as a Hermes may name a command, and once.
+fn pinned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    use serde::de::Error;
+    let names = Option::<Vec<String>>::deserialize(d)?;
+    let Some(list) = &names else { return Ok(None) };
+    if list.len() > MAX_PINNED {
+        return Err(D::Error::custom(format!("at most {MAX_PINNED} names")));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for name in list {
+        let named = (1..=32).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+        if !named {
+            return Err(D::Error::custom("not the name of a command"));
+        }
+        if !seen.insert(name) {
+            return Err(D::Error::custom("a name twice"));
+        }
+    }
+    Ok(names)
 }
 
 impl ProfileSettings {
     /// Every key.
-    pub const KEYS: [&'static str; 1] = ["hermes.show_steps"];
+    pub const KEYS: [&'static str; 2] = ["hermes.show_steps", "hermes.pinned"];
 
     /// All of them as a key/value map.
     pub fn to_map(&self) -> Map<String, Value> {

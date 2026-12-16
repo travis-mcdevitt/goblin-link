@@ -213,7 +213,10 @@ fn each_profile_keeps_its_own_show_steps_and_the_device_its_own_settings() {
         map(json!({"hermes.show_steps": false, "appearance.mode": "dark"}))
     );
     let saved: Value = serde_json::from_slice(&std::fs::read(&a).unwrap()).unwrap();
-    assert_eq!(saved, json!({"hermes.show_steps": false}));
+    assert_eq!(
+        saved,
+        json!({"hermes.show_steps": false, "hermes.pinned": null})
+    );
     let saved: Value = serde_json::from_slice(&std::fs::read(&device).unwrap()).unwrap();
     assert!(saved.get("hermes.show_steps").is_none(), "not the device's");
     assert!(first.set(&map(json!({"hermes.show_steps": "no"}))).is_err());
@@ -233,4 +236,54 @@ fn each_profile_keeps_its_own_show_steps_and_the_device_its_own_settings() {
         alone.set(&map(json!({"hermes.show_steps": false}))),
         Err(StoreError::UnknownSetting(_))
     ));
+}
+
+/// What is pinned is each profile's own and kept in order. Emptying it is kept too, apart
+/// from never having changed it; anything that is not a list of command names is refused.
+#[test]
+fn each_profile_keeps_what_it_pinned() {
+    let t = tempfile::tempdir().unwrap();
+    let device = t.path().join("settings.json");
+    let (a, b) = (t.path().join("a.json"), t.path().join("b.json"));
+    let open = |profile: &std::path::Path| {
+        SettingsStore::open(&device)
+            .unwrap()
+            .with_profile(profile)
+            .unwrap()
+    };
+    let pinned = |s: &SettingsStore| s.get(None).unwrap()["hermes.pinned"].clone();
+    let mut first = open(&a);
+    assert_eq!(pinned(&first), Value::Null);
+    for names in [json!(["usage", "pdf", "a_b-2"]), json!([])] {
+        first.set(&map(json!({"hermes.pinned": names}))).unwrap();
+        assert_eq!(pinned(&open(&a)), names, "kept for the next start");
+    }
+    assert_eq!(pinned(&open(&b)), Value::Null, "not another profile's");
+
+    let many = |n: usize| -> Vec<String> { (0..n).map(|i| format!("c{i}")).collect() };
+    first
+        .set(&map(json!({"hermes.pinned": many(300)})))
+        .unwrap();
+    for bad in [
+        json!("usage"),
+        json!([1]),
+        json!([""]),
+        json!(["/usage"]),
+        json!(["Usage"]),
+        json!(["a b"]),
+        json!(["a".repeat(33)]),
+        json!(["usage", "usage"]),
+        json!(many(301)),
+    ] {
+        let set = first.set(&map(json!({"hermes.pinned": bad})));
+        assert!(set.is_err(), "{bad}");
+    }
+    assert_eq!(pinned(&first), json!(many(300)), "what was kept stays");
+
+    // A file with a bad list loses that list, not the rest of it.
+    let file = json!({"hermes.show_steps": false, "hermes.pinned": ["No!"]});
+    std::fs::write(&b, file.to_string()).unwrap();
+    let second = open(&b);
+    assert_eq!(pinned(&second), Value::Null);
+    assert_eq!(second.get(None).unwrap()["hermes.show_steps"], false);
 }

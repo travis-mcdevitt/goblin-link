@@ -53,6 +53,7 @@ const CASES: &[(&str, &str, Mode)] = &[
     ("chat-steps-long", "chat@steps-long", Mode::Dark),
     ("settings-hermes", "settings@hermes", Mode::Dark),
     ("commands", "commands", Mode::Dark),
+    ("commands-all", "commands-all", Mode::Dark),
     ("commands-find", "commands-find", Mode::Light),
     ("commands-busy", "commands@replying", Mode::Light),
     ("commands-older", "commands-older", Mode::Dark),
