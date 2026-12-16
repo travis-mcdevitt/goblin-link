@@ -176,6 +176,28 @@ Only `result.muse_name` supplies the display name. A missing, malformed or
 denied response leaves the name at `Muse` without a retry. The separate
 `/identity` request still supplies avatar metadata only.
 
+### Paired Linux avatar support (#201, open)
+
+At SDK [8e5cc11](https://github.com/facebookincubator/muse-gadget-sdk/tree/8e5cc117f2132e8d81041e47249c882fbface90d),
+[Linux #501](https://github.com/facebookincubator/muse-gadget-sdk/pull/501)
+and the [Linux client](https://github.com/facebookincubator/muse-gadget-sdk/blob/8e5cc117f2132e8d81041e47249c882fbface90d/linux/src/musegadget/link_client.py#L531-L542)
+establish name lookup. Routing a request over service 6 says nothing about
+which avatar reads a paired Linux credential permits.
+
+[ESP32 #521](https://github.com/facebookincubator/muse-gadget-sdk/pull/521)
+and the [firmware guide](https://github.com/facebookincubator/muse-gadget-sdk/blob/8e5cc117f2132e8d81041e47249c882fbface90d/esp32/docs/avatar-sources.md#L85-L101)
+describe `GET /api/gadget/identity` with `gadget.identity.read`,
+`result.updated_ms` and returned still and
+[clip URLs](https://github.com/facebookincubator/muse-gadget-sdk/blob/8e5cc117f2132e8d81041e47249c882fbface90d/esp32/docs/avatar-sources.md#L278-L281) under
+`/api/gadget/identity/avatar?`. The Linux and shared protocol trees
+document neither that scope for paired Linux clients nor those asset reads.
+
+Before changing retrieval, obtain a public SDK statement or Linux fixture
+confirming that ordinary paired Linux credentials may read both metadata
+and returned assets on service 6, including which clips are supported.
+Keep the existing avatar flow separate. Never retry a refused Gadget request
+through the daemon or general file access.
+
 ### JSON parity
 
 Decoding uses `serde_json`, which (unlike CPython's `json`) rejects `NaN`/
