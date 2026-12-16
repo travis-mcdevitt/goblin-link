@@ -942,6 +942,16 @@ impl App {
             }
             changed = true;
         }
+        // The sheet was opened before what this profile pinned was known (or the profile
+        // changed under it): now it is, and the sheet starts again from that.
+        if matches!(self.overlay, Overlay::Commands) || self.controls_over_commands {
+            let early = self.data.setting(crate::data::PINNED).is_none();
+            if self.sheet.early && !early {
+                self.show_commands(self.sheet.tab);
+                changed = true;
+            }
+            self.sheet.early = early;
+        }
         // A call runs inside the chat: the avatar grows while it lasts and follows its state.
         // An ending is quiet unless something went wrong.
         if let Some(reason) = self.data.take_call_end() {
@@ -1962,6 +1972,7 @@ impl App {
             self.data.hermes_commands(),
             &self.pins(),
         );
+        self.sheet.early = self.data.setting(crate::data::PINNED).is_none();
         self.overlay = Overlay::Commands;
         self.mark_dirty();
     }
@@ -5282,6 +5293,24 @@ mod profile_overlay_tests {
         app.data.set_demo_scenario("pins-unknown");
         hit(&mut app, &mut ui, Button::Y);
         assert_eq!(app.data.setting(crate::data::PINNED), None);
+
+        // Known while the sheet is open: it shows them and no others, in their order, and a
+        // change starts from them.
+        app.tick(&mut ui, 1000);
+        let set = |app: &mut App, pins: serde_json::Value| {
+            app.data.set_setting(crate::data::PINNED, pins).unwrap();
+        };
+        set(&mut app, serde_json::json!(["new", "status"]));
+        app.tick(&mut ui, 1016);
+        assert_eq!(shown(&app), ["/new", "/status"]);
+        hit(&mut app, &mut ui, Button::Y);
+        hit(&mut app, &mut ui, Button::Y);
+        assert_eq!(app.pins(), ["new", "status"]);
+
+        let (mut app, mut ui) = command_sheet(&["hermes-commands", "pins-unknown"]);
+        set(&mut app, serde_json::json!([]));
+        app.tick(&mut ui, 1000);
+        assert!(shown(&app).is_empty());
     }
 
     /// X finds a command by part of its name or a word of what it does, in the commands or

@@ -54,6 +54,8 @@ pub(super) struct Sheet {
     /// What was pinned when the Pinned tab was shown. It lists these until it is left, so
     /// that what is unpinned there keeps its place and can be pinned again.
     held: Vec<String>,
+    /// What this profile has pinned was not known yet when that was taken.
+    pub early: bool,
     /// What the list is narrowed to, as typed.
     pub filter: String,
     /// The keyboard is up, typing the filter.
