@@ -60,13 +60,12 @@ from `main` under Actions with a full commit SHA and a channel, `dev` or `stable
 a commit whose latest CI run did not pass, and every run while the `release` environment has
 no required reviewer. It builds the pak as CI does and publishes only after the owner approves
 its publish job, which runs in that environment. Each release carries `Goblin.Link.pak.zip`
-and `Goblin.Link.pak.zip.sha256`; its notes name the commit, and `hermes-plugin/` from that
-commit is the plugin that matches. The rules are in `tools/release.py`, tested by
+and `Goblin.Link.pak.zip.sha256`. Use `hermes-plugin/` from the tagged commit. The rules are in `tools/release.py`, tested by
 `tools/test-release.py`. The environment guards only this workflow: anyone with write access
 can still tag or release by hand, which immutable releases and a tag ruleset for `v*` would
 stop.
 
-**dev**, for testers: any commit on `main`. Its version is `main`'s stable version plus
+**dev**, for testers: a commit on `main` with `RELEASE-NOTES.txt`. Its version is `main`'s stable version plus
 `-dev.N`, N one more than the highest such tag: `v0.1.1-dev.1`, then `v0.1.1-dev.2`. The
 build's own copy of `Cargo.toml` and `pak.json` says that version, so Settings shows it;
 nothing is committed. It is a pre-release, never marked latest, so the README's links and
@@ -84,13 +83,28 @@ the store do not change.
    its tag does not exist yet. The release is tagged at that commit and marked latest.
 3. Merge the PR once the release exists.
 
-Pak Store compares versions as dot-separated numbers and reads a suffix such as `-dev.N` as a
-fourth number, so `v0.1.1-dev.2` sorts above `v0.1.1` and below `v0.1.2`. That is why a dev
-build carries the current stable version: testers are offered the next stable release over
-it, where a `v0.1.2-dev.N` would sort above `v0.1.2` and strand them. Only plain `vX.Y.Z`
-versions go to the store, and `pak.json` on `main` changes only in a release PR whose
-release already exists: the store reads it from `main` every hour and builds the download
-link from its version.
+The dev job enables experimental video in both binaries. Calls remain audio-only until
+the owner enables **Live video**. Stable and ordinary CI builds keep the default features.
+Only a stable release changes the store version on `main`. The
+[store comparator](https://github.com/LoveRetro/nextui-pak-store/blob/0c08c47d3a1cd0124675b570f6e8af20b772aa29/state/helpers.go#L345-L369)
+ranks a prerelease below the same stable version. It may offer that stable build over a
+manual dev install. Our update screen follows Goblin Link's release order instead.
+
+## Update notes
+
+Edit `RELEASE-NOTES.txt` for a dev build. Use plain paragraphs up to 2048 bytes.
+The dev stamp puts them under the generated tag in the build's copy of `pak.json`.
+Stable builds use the matching changelog entry already there. The UI embeds that entry.
+The Pak includes it as `WHATS-NEW.txt` with the tag. The publish job checks its digest
+against the planned text and uses the file as the GitHub release notes.
+
+The launcher selects the existing data directory, including the older `musegadget`
+location. It keeps one tag in `last-update` outside the Pak. A fresh install records
+its version silently. Done or Ask Muse records the highest version seen. Rolling back
+doesn't lower it. Versions through v0.1.1 left no marker. For those, only a pre-existing
+native UI log suggests a previous launch. We check its presence before opening it, never
+its contents. Removing the log can hide an upgrade. Retained data can make a reinstall
+look like an upgrade. The launcher leaves profiles and settings in place.
 
 ## Tests
 

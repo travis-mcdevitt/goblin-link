@@ -13,6 +13,14 @@ for h in "$PAK_DIR"/platforms/*/hooks/autostart.sh; do
     break
 done
 
+# Check before the redirect below creates the file. Only the native UI
+# left this name, even in a data folder shared with the old Python app.
+export GOBLIN_UPDATE_DIR="$DATA"
+unset GOBLIN_PRIOR_UI
+if [ -f "$LOGS/goblin-ui.log" ] && [ ! -L "$LOGS/goblin-ui.log" ]; then
+    export GOBLIN_PRIOR_UI=1
+fi
+
 # Debug: with $DATA/debug-input present, log raw controller events (with times, and the
 # presses and repeats made from them) to goblin-ui.log; with $DATA/debug-stats, frame times.
 [ -f "$DATA/debug-input" ] && export GOBLIN_UI_INPUT_LOG=1

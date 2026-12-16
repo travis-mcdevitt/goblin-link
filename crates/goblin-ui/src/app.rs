@@ -17,6 +17,7 @@ use crate::data::{ConsentKind, DataProvider, MockProvider, MAIN_CHAT};
 
 mod commands;
 mod screens;
+mod upgrade;
 
 /// A screen in the router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +76,7 @@ enum Overlay {
     Pairing,
     /// First run: nothing is paired yet. A starts pairing the profile in use.
     Welcome,
+    Upgrade,
     /// The buttons for where the owner is (Select), listed in `App::controls`.
     Controls,
     /// Something Muse built, named in `App::sheet_build`: approve or turn down one that is
@@ -284,6 +286,7 @@ pub struct App {
     answers_shown: Option<(goblin_ipc::types::RequestView, u64)>,
     /// The first-run card has been shown (or was not needed) this session.
     welcomed: bool,
+    upgrade: Option<upgrade::Notice>,
     /// What the controls sheet lists.
     controls: Vec<(Button, &'static str)>,
     /// The row of the chat list the controls were opened over, to go back to.
@@ -416,6 +419,7 @@ impl App {
             card_seen: None,
             answers_shown: None,
             welcomed: false,
+            upgrade: None,
             controls: Vec::new(),
             controls_over_list: None,
             controls_over_commands: false,
@@ -898,9 +902,10 @@ impl App {
                 }
             }
         }
+        changed |= self.offer_upgrade();
         // There is no inbox to read: with the app open, what arrived has been seen (which
         // also lets the lights rest).
-        if self.data.unseen_notices() {
+        if !matches!(self.overlay, Overlay::Upgrade) && self.data.unseen_notices() {
             self.data.mark_notices_seen();
             changed = true;
         }
@@ -1676,6 +1681,7 @@ impl App {
                     }
                 }
             }
+            Overlay::Upgrade => self.handle_upgrade(ev),
             Overlay::Welcome => {
                 if ev.just_pressed(Button::B) {
                     self.overlay = Overlay::None;
@@ -2775,6 +2781,16 @@ impl App {
         // Whatever card this frame draws is the one that can be answered after it.
         self.card_shown = None;
         self.sheet_shown = None;
+        if matches!(self.overlay, Overlay::Upgrade) {
+            self.dirty = false;
+            self.card_seen = None;
+            let bounds = Rect::new(0., 0., canvas.width() as f32, canvas.height() as f32);
+            let theme = self.theme.clone();
+            let mut p = Painter::new(canvas, ui, &theme, now_ms);
+            p.clear_page();
+            self.draw_upgrade(&mut p, bounds);
+            return;
+        }
         self.draw_frame(canvas, ui, now_ms);
         // A card that was not drawn is off the screen: when it is back, its answers have
         // their first moment again.
@@ -3279,6 +3295,7 @@ impl App {
 
     fn render_overlay(&mut self, p: &mut Painter, bounds: Rect) {
         match &self.overlay {
+            Overlay::Upgrade => {} // Already drawn in place of the chat.
             Overlay::None => {
                 if self.keyboard_open && self.active() == Screen::Chat {
                     let kbh = p.keyboard_height();
