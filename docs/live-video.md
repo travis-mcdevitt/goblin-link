@@ -131,7 +131,11 @@ native UI at 1024 × 768 against the IPC server
 with fixture replies. The real daemon call loop, speaker worker, private
 video socket, FFmpeg and SDL run together. A synthetic peer exchanges PCM
 at 20 ms intervals and sends a moving 448 × 768 H.264 pattern at 25 fps.
-Two follow-up phrases arrive in bursts of three 40 ms recorder blocks.
+Each reply requires speech followed by 200 ms of quiet. The test verifies
+all three replies at the speaker sink. After the first reply, capture pauses
+for 720 ms without closing. Two follow-up phrases then arrive in bursts of
+three 40 ms recorder blocks. A separate test closes the recorder while the
+peer is still up and checks that the call ends with exactly one cleanup.
 The test checks that all 36 packets of each phrase survive, that speaker
 echo is suppressed and that quiet incoming audio lets capture resume.
 The peer pauses pictures for five seconds and resumes with an IDR. The

@@ -282,6 +282,9 @@ async fn drive_controls(
     let mut bytes_at_gap = 0;
     let mut after_flush = None;
     let mut followups = [0; 2];
+    let (mut voiced, mut quiet) = (0, 0);
+    let mut responses = Vec::new();
+    let mut reply_until = 0;
     let voice: Vec<_> = (0..960)
         .flat_map(|i| (((i as f32 * 0.05).sin() * 7000.0) as i16).to_le_bytes())
         .collect();
@@ -309,13 +312,34 @@ async fn drive_controls(
                 .await
                 .unwrap();
         }
+        // Exercise mute first. Then the peer must actually hear a phrase
+        // and 200 ms of quiet before it will answer. No clock-only replies.
+        if tick >= 76 && responses.len() < 3 {
+            if audible {
+                voiced += 1;
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+            if quiet == 10 && std::mem::take(&mut voiced) >= 35 {
+                responses.push(tick);
+                reply_until = if responses.len() == 3 {
+                    usize::MAX
+                } else {
+                    tick + 48
+                };
+            }
+        }
         // The first turn has regular 40 ms reads. Model a recorder delivering
         // three complete reads together after playback starts. Speech at
         // the mic during a reply represents speaker echo and must be gated.
-        let replying = matches!(tick, 126..=173 | 258..=305 | 390..);
-        let talking = matches!(tick, 0..=123 | 210..=245 | 342..=377);
+        let replying = tick < reply_until;
+        let talking = matches!(tick, 0..=113 | 210..=245 | 342..=377);
         let blocks = if (126..750).contains(&tick) { 3 } else { 1 };
-        if tick % (2 * blocks) == 0 {
+        // An open but starved capture pipe after the first reply is
+        // distinct from EOF. The send clock must keep running in silence.
+        let starved = (174..210).contains(&tick);
+        if !starved && tick % (2 * blocks) == 0 {
             for _ in 0..blocks {
                 let block = if talking || replying {
                     voice.clone()
@@ -326,20 +350,39 @@ async fn drive_controls(
             }
         }
         // Quiet packets continue between the three assistant replies.
-        let level = if replying { 5000 } else { 45 };
+        let level = if replying {
+            5000 + responses.len() as i16 * 500
+        } else {
+            45
+        };
         inbound.send(Event::Audio(vec![level; 480])).await.unwrap();
         match tick {
-            30..=74 | 108..=124 => assert!(audible),
-            75 | 100 => writeln!(input, "f1").unwrap(),
-            83..=99 | 135..=173 | 267..=305 | 399..=499 => assert!(!audible),
+            20..=39 | 76..=114 => assert!(audible),
+            40 | 65 => writeln!(input, "f1").unwrap(),
+            48..=64 | 115..=123 | 135..=210 | 267..=305 | 399..=499 => assert!(!audible),
             211..=246 => followups[0] += usize::from(audible),
             343..=378 => followups[1] += usize::from(audible),
             247..=257 | 379..=389 => assert!(!audible),
             390 => {
                 println!("Follow-up speech delivered (20 ms frames out of 36 each): {followups:?}");
                 assert_eq!(followups, [36, 36]);
+                assert_eq!(responses, [124, 256, 388]);
+                println!("Speech-triggered replies at ticks {responses:?}");
             }
-            500 => bytes_at_gap = sink.metadata().unwrap().len(),
+            500 => {
+                let played = std::fs::read(sink).unwrap();
+                bytes_at_gap = played.len() as u64;
+                for level in [5500i16, 6000, 6500] {
+                    let count = played
+                        .chunks_exact(2)
+                        .filter(|sample| *sample == level.to_le_bytes())
+                        .count();
+                    assert!(
+                        count >= 40 * 480,
+                        "missing reply at speaker: {level}, {count}"
+                    );
+                }
+            }
             749 => {
                 let bytes = sink.metadata().unwrap().len() - bytes_at_gap;
                 assert!(bytes >= 247 * 960, "speaker stalled during gap: {bytes}");

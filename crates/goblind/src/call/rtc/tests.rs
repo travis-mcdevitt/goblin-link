@@ -297,6 +297,15 @@ fn recording_speaker(output: &std::path::Path) -> Output {
 
 #[tokio::test]
 async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() {
+    exercise_audio(false).await;
+}
+
+#[tokio::test]
+async fn recorder_eof_after_reply_ends_media_and_cleans_up_once() {
+    exercise_audio(true).await;
+}
+
+async fn exercise_audio(recorder_eof: bool) {
     use tokio::{io::AsyncWriteExt, net::UnixStream};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("video.sock");
@@ -322,11 +331,6 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         limit: Duration::from_secs(1),
     };
     let (mic_tx, mic) = mpsc::channel(CAPTURE_BLOCKS);
-    let capture = |sample: i16| {
-        mic_tx
-            .try_send(sample.to_le_bytes().repeat(super::super::FRAME_SAMPLES))
-            .unwrap();
-    };
     let (sent, mut outgoing) = mpsc::channel(32);
     let (inbound, events) = mpsc::channel(32);
     let peer = SyntheticPeer { events, sent };
@@ -339,6 +343,11 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         },
     );
     let controls = async {
+        let capture = |sample: i16| {
+            mic_tx
+                .try_send(sample.to_le_bytes().repeat(super::super::FRAME_SAMPLES))
+                .unwrap();
+        };
         // The display is connected and never reads. Fill its entire byte budget.
         for _ in 0..6 {
             inbound
@@ -390,7 +399,12 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
         }
         assert_eq!(after, output.metadata().unwrap().len());
         let end = Instant::now();
-        tx.send(CallCmd::End).await.unwrap();
+        if recorder_eof {
+            // EOF closes the capture channel while the peer is still up.
+            drop(mic_tx);
+        } else {
+            tx.send(CallCmd::End).await.unwrap();
+        }
         end
     };
     let (reason, end) = timeout(Duration::from_secs(3), async {
@@ -398,7 +412,13 @@ async fn stalled_then_closed_display_keeps_both_audio_directions_and_controls() 
     })
     .await
     .unwrap();
-    assert_eq!(reason.as_deref(), Some("local_end"));
+    let expected = if recorder_eof {
+        "Microphone stopped"
+    } else {
+        "local_end"
+    };
+    assert_eq!(reason.as_deref(), Some(expected));
+    assert!(outgoing.is_closed());
     assert!(end.elapsed() < Duration::from_secs(1));
     assert_eq!(*signal.calls.lock().unwrap(), [ENDPOINT, JOIN, END]);
 }
