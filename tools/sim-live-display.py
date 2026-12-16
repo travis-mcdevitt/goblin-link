@@ -151,7 +151,7 @@ async def exercise(directory, enabled, approval=False, held=False):
                 print((await app.stderr.read()).decode())
 
 
-async def upgrade(directory):
+async def upgrade(directory, switch=None):
     """Exercise the native composer against an isolated, synthetic daemon."""
     control, keys = directory / 'active', directory / 'keys'
     marker = directory / 'last-update'
@@ -159,6 +159,7 @@ async def upgrade(directory):
     os.mkfifo(keys)
     ready = asyncio.Event()
     sent = asyncio.Queue()
+    streams = asyncio.Queue()
 
     async def ipc(reader, writer):
         try:
@@ -173,6 +174,7 @@ async def upgrade(directory):
                 writer.write(json.dumps(dict(id=msg['id'], ok=True, result=reply)).encode() + b'\n')
                 await writer.drain()
                 if method == 'profile.list':
+                    await streams.put(writer)
                     ready.set()
         except ConnectionError:
             pass
@@ -196,6 +198,25 @@ async def upgrade(directory):
                 pak = json.loads((ROOT / 'pak.json').read_text())
                 tag = pak['version']
                 assert marker.read_text().strip() == tag and sent.empty()
+                if switch:
+                    print('x', file=fifo)  # edit the suggested text
+                    writer = await asyncio.wait_for(streams.get(), 1)
+                    if switch == 'event':
+                        event = dict(seq=4412, event='daemon.profile_changed', data={'profile': 'work'})
+                        writer.write(json.dumps(event).encode() + b'\n')
+                        await writer.drain()
+                    else:
+                        # Even a replacement daemon advertising the same profile
+                        # name must not inherit a draft from the old connection.
+                        writer.close()
+                        await asyncio.wait_for(streams.get(), 5)
+                    await asyncio.sleep(.5)
+                    print('start', file=fifo)
+                    await asyncio.sleep(.4)
+                    print('quit', file=fifo)
+                    assert await asyncio.wait_for(app.wait(), 2) == 0 and sent.empty()
+                    print('No stale update sent after', switch)
+                    return
                 print('start', file=fifo)
                 method, params = await asyncio.wait_for(sent.get(), 2)
                 assert method == 'chat.send' and params['chat'] == 'main'
@@ -212,8 +233,9 @@ async def upgrade(directory):
 
 
 async def main():
-    with tempfile.TemporaryDirectory() as tmp:
-        await upgrade(Path(tmp))
+    for switch in [None, 'event', 'reconnect']:
+        with tempfile.TemporaryDirectory() as tmp:
+            await upgrade(Path(tmp), switch)
     for enabled, approval in [(False, False), (True, False), (True, True)]:
         with tempfile.TemporaryDirectory() as tmp:
             await exercise(Path(tmp), enabled, approval)

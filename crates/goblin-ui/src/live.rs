@@ -184,6 +184,11 @@ pub struct LiveProvider {
     switching_profile: bool,
     profile_error: Option<String>,
     profiles: Vec<crate::data::ProfileEntry>,
+    // The displayed list can outlive a connection. A suggested message
+    // needs a paired status and an explicit Muse listing from this one.
+    draft_epoch: u64,
+    paired_status: bool,
+    listed_muse: Option<String>,
     /// The longest a voice note may be, as the daemon last said.
     note_cap_s: u32,
     pairing: Option<crate::data::PairingView>,
@@ -275,6 +280,9 @@ impl LiveProvider {
             switching_profile: false,
             profile_error: None,
             profiles: Vec::new(),
+            draft_epoch: 0,
+            paired_status: false,
+            listed_muse: None,
             note_cap_s: 60,
             pairing: None,
             pairing_hermes: false,
@@ -364,7 +372,14 @@ impl LiveProvider {
         }
     }
 
+    fn invalidate_draft_target(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.paired_status = false;
+        self.listed_muse = None;
+    }
+
     fn drop_client(&mut self, why: &str) {
+        self.invalidate_draft_target();
         #[cfg(feature = "live-video")]
         {
             self.video = None;
@@ -532,6 +547,8 @@ impl LiveProvider {
             Pending::Status => {
                 if let Ok(s) = serde_json::from_value::<Status>(value) {
                     self.apply_status(&s);
+                } else {
+                    self.paired_status = false;
                 }
             }
             Pending::ChatList => {
@@ -612,9 +629,20 @@ impl LiveProvider {
                 }
             }
             Pending::Profiles => {
+                self.listed_muse = None;
                 if let Ok(list) =
                     serde_json::from_value::<goblin_ipc::types::ProfileListResult>(value)
                 {
+                    let mut active = list.profiles.iter().filter(|p| p.name == list.active);
+                    if let Some(p) = active.next() {
+                        if ok
+                            && active.next().is_none()
+                            && p.paired
+                            && p.agent.as_deref() == Some("muse")
+                        {
+                            self.listed_muse = Some(p.name.clone());
+                        }
+                    }
                     self.profiles = list
                         .profiles
                         .into_iter()
@@ -837,6 +865,7 @@ impl LiveProvider {
     /// conversation, side chats, inbox, command log and what Muse was doing. Each profile is
     /// another account; none of one may stay on screen under another's name.
     fn forget_profile(&mut self) {
+        self.invalidate_draft_target();
         // A failed save restores settings_kept, even during a profile switch.
         self.settings.remove("voice.live_video");
         self.settings_kept.remove("voice.live_video");
@@ -877,6 +906,7 @@ impl LiveProvider {
             }
             self.profile = s.profile.clone();
         }
+        self.paired_status = s.paired;
         self.name = s.agent.name.clone();
         self.avatar_dir = s.agent.avatar_path.clone();
         self.device.link = map_link(s.link);
@@ -1072,6 +1102,8 @@ impl LiveProvider {
                 if e.profile != self.profile {
                     self.switching_profile = true;
                     self.forget_profile();
+                } else {
+                    self.invalidate_draft_target();
                 }
                 self.device.link = LinkState::Reconnecting;
             }
@@ -1088,6 +1120,7 @@ impl LiveProvider {
                 self.consent = consent;
             }
             Event::PairState(e) => {
+                self.invalidate_draft_target();
                 use crate::data::PairStep;
                 use goblin_ipc::types::PairPhase;
                 let step = match e.state {
@@ -1507,6 +1540,29 @@ impl DataProvider for LiveProvider {
 
     fn profiles(&self) -> Vec<crate::data::ProfileEntry> {
         self.profiles.clone()
+    }
+
+    fn muse_draft_target(&self) -> Option<(&str, u64)> {
+        let name = self.listed_muse.as_deref()?;
+        if !self.paired_status
+            || self.switching_profile
+            || name.is_empty()
+            || name != self.profile
+            || self.pending.values().any(|p| {
+                matches!(
+                    p,
+                    Pending::Profiles
+                        | Pending::ProfileChange
+                        | Pending::ProfileSwitch(_)
+                        | Pending::ProfileSwitchStatus(_)
+                        | Pending::PairStart
+                        | Pending::Status
+                )
+            })
+        {
+            return None;
+        }
+        Some((name, self.draft_epoch))
     }
 
     fn take_profile_error(&mut self) -> Option<String> {
@@ -2127,6 +2183,61 @@ mod tests {
         let view = p.pairing.as_ref().unwrap();
         assert!(view.hermes, "only a Hermes is connected to this way");
         assert!(!view.step.ended());
+    }
+
+    #[test]
+    fn update_draft_needs_fresh_matching_status_and_profile_list() {
+        let mut p = LiveProvider::new("/nonexistent");
+        let status = |p: &mut LiveProvider, name: &str, paired: bool| {
+            p.pending.insert(1, Pending::Status);
+            p.on_response(Response::success(
+                1,
+                serde_json::json!({
+                    "profile": name, "paired": paired, "link":"online", "agent":{"name":"Demo"},
+                    "vm":{}, "uptime_s":1, "version":"demo"
+                }),
+            ));
+        };
+        let list = |p: &mut LiveProvider, name: &str, agent: &str| {
+            p.pending.insert(2, Pending::Profiles);
+            p.on_response(Response::success(
+                2,
+                serde_json::json!({
+                    "active":name, "profiles":[{"name":name,"agent":agent,
+                        "paired":true, "has_sdk_token":false}]
+                }),
+            ));
+        };
+        list(&mut p, "one", "muse");
+        assert!(p.muse_draft_target().is_none());
+        status(&mut p, "one", true);
+        let (_, first) = p.muse_draft_target().unwrap();
+        p.pending.insert(2, Pending::Profiles);
+        assert!(p.muse_draft_target().is_none());
+        p.on_response(Response::success(2, serde_json::json!({})));
+        assert!(p.muse_draft_target().is_none());
+        for (name, agent) in [("two", "muse"), ("one", "hermes"), ("one", "unknown")] {
+            list(&mut p, name, agent);
+            assert!(p.muse_draft_target().is_none());
+        }
+        list(&mut p, "one", "muse");
+        status(&mut p, "one", false);
+        assert!(p.muse_draft_target().is_none());
+        p.drop_client("synthetic reconnect");
+        status(&mut p, "one", true);
+        assert!(p.muse_draft_target().is_none());
+        list(&mut p, "one", "muse");
+        assert_ne!(p.muse_draft_target().unwrap().1, first);
+        status(&mut p, "two", true);
+        assert!(p.muse_draft_target().is_none());
+        list(&mut p, "two", "muse");
+        assert_eq!(p.muse_draft_target().unwrap().0, "two");
+        p.on_event(Event::ProfileChanged(
+            goblin_ipc::types::ProfileChangedEvent {
+                profile: "three".into(),
+            },
+        ));
+        assert!(p.muse_draft_target().is_none());
     }
 
     #[test]

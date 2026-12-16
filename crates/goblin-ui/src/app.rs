@@ -287,6 +287,7 @@ pub struct App {
     /// The first-run card has been shown (or was not needed) this session.
     welcomed: bool,
     upgrade: Option<upgrade::Notice>,
+    upgrade_draft: Option<(String, u64)>,
     /// What the controls sheet lists.
     controls: Vec<(Button, &'static str)>,
     /// The row of the chat list the controls were opened over, to go back to.
@@ -420,6 +421,7 @@ impl App {
             answers_shown: None,
             welcomed: false,
             upgrade: None,
+            upgrade_draft: None,
             controls: Vec::new(),
             controls_over_list: None,
             controls_over_commands: false,
@@ -793,6 +795,7 @@ impl App {
             }
             changed = true;
         }
+        changed |= self.discard_stale_upgrade_draft();
         if std::mem::take(&mut self.want_older) && self.data.load_older() {
             changed = true;
         }
@@ -1989,6 +1992,9 @@ impl App {
             return;
         }
         type_key(&mut self.kb, &mut self.composer, ev);
+        if self.renaming.is_none() && self.composer.is_empty() {
+            self.upgrade_draft = None;
+        }
     }
 
     /// Opens the command sheet. While a reply is under way, stopping it is what is most
@@ -2130,11 +2136,18 @@ impl App {
     }
 
     fn send_composer(&mut self, ui: &mut Ui) {
-        if self.composer.trim().is_empty() {
+        if self.discard_stale_upgrade_draft() || self.composer.trim().is_empty() {
+            return;
+        }
+        if self.upgrade_draft.is_some()
+            && (self.data.active_chat() != MAIN_CHAT || self.waiting_request().is_some())
+        {
             return;
         }
         let text = std::mem::take(&mut self.composer);
-        if !self.send_text(&text, ui) {
+        if self.send_text(&text, ui) {
+            self.upgrade_draft = None;
+        } else {
             self.composer = text; // keep what the user typed so they can retry
         }
     }
@@ -2308,6 +2321,7 @@ impl App {
                 // Whatever is open belongs to the profile being left.
                 self.keyboard_open = false;
                 self.composer.clear();
+                self.upgrade_draft = None;
                 self.data.switch_profile(&name).map(|()| {
                     self.show_toast(ToastKind::Info, "Switching profile", &name);
                     self.open_chat(MAIN_CHAT);

@@ -1,6 +1,7 @@
 //! The launcher selects the same data directory as the daemon. No profile
 //! or pairing files are needed to remember the last update the owner saw.
 use super::*;
+#[cfg(test)]
 use crate::data::AgentKind;
 use std::{
     fs::{self, OpenOptions},
@@ -145,18 +146,34 @@ impl App {
         self.composer.is_empty()
             && self.data.active_chat() == MAIN_CHAT
             && self.waiting_request().is_none()
-            && self
-                .data
-                .profiles()
-                .iter()
-                .any(|p| p.active && p.paired && p.agent == Some(AgentKind::Muse))
+            && self.data.muse_draft_target().is_some()
+    }
+
+    // Both Start shortcuts pass here. Also clear the draft before drawing
+    // another profile, even if a rename has temporarily borrowed the keyboard.
+    pub(super) fn discard_stale_upgrade_draft(&mut self) -> bool {
+        let Some((name, epoch)) = &self.upgrade_draft else {
+            return false;
+        };
+        if self.data.muse_draft_target() == Some((name.as_str(), *epoch)) {
+            return false;
+        }
+        self.upgrade_draft = None;
+        if let Some((_, saved)) = &mut self.renaming {
+            saved.clear();
+        } else {
+            self.composer.clear();
+            self.keyboard_open = false;
+        }
+        true
     }
 
     pub(super) fn handle_upgrade(&mut self, ev: InputEvent) {
         let ask = ev.just_pressed(Button::A) && self.can_ask_muse();
         if ask || ev.just_pressed(Button::B) {
             if let Some(notes) = self.upgrade.take() {
-                if ask {
+                if let Some((name, epoch)) = self.data.muse_draft_target().filter(|_| ask) {
+                    self.upgrade_draft = Some((name.to_owned(), epoch));
                     // The keyboard shows the end of one line. Keep the
                     // question visible where the owner can edit it.
                     let changes = notes.body.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -356,6 +373,59 @@ mod tests {
         remember(&path, "v0.0.1").unwrap();
         let (app, _) = launch(dir.path(), None, "");
         assert!(matches!(app.overlay, Overlay::Welcome));
+    }
+
+    #[test]
+    fn edited_notes_cannot_follow_an_external_profile_switch_on_either_start_path() {
+        for agent in [AgentKind::Muse, AgentKind::Hermes] {
+            for keyboard in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+                let mut mock = MockProvider::new();
+                mock.profiles[1].agent = Some(agent);
+                let mut app = App::with_provider(Theme::new(Mode::Light, 1.), Box::new(mock));
+                let mut ui = Ui::new().unwrap();
+                app.check_upgrade(dir.path(), true);
+                app.tick(&mut ui, 100);
+                tap(&mut app, &mut ui, Button::A);
+                assert!(app.keyboard_open);
+                app.composer.push_str(" Edited.");
+                if !keyboard {
+                    tap(&mut app, &mut ui, Button::B);
+                }
+                let count = app.data.main_chat().len();
+                app.data.switch_profile("work").unwrap();
+                // Start can arrive before the next tick.
+                tap(&mut app, &mut ui, Button::Start);
+                assert_eq!(app.data.main_chat().len(), count);
+                assert!(app.composer.is_empty() && !app.keyboard_open);
+            }
+        }
+    }
+
+    #[test]
+    fn profile_refresh_drops_only_an_update_draft_even_while_renaming() {
+        for ordinary in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            remember(&dir.path().join(MARKER), "v0.0.1").unwrap();
+            let (mut app, mut ui) = launch(dir.path(), Some(AgentKind::Muse), "");
+            tap(
+                &mut app,
+                &mut ui,
+                if ordinary { Button::B } else { Button::A },
+            );
+            if ordinary {
+                app.composer = "my draft".into();
+            }
+            let saved = std::mem::replace(&mut app.composer, "new title".into());
+            app.renaming = Some((RenameTarget::Chat("side".into()), saved));
+            app.keyboard_open = true;
+            app.data.switch_profile("work").unwrap();
+            app.tick(&mut ui, 200);
+            assert_eq!(app.composer, "new title");
+            tap(&mut app, &mut ui, Button::B);
+            assert_eq!(app.composer, if ordinary { "my draft" } else { "" });
+        }
     }
 
     #[test]
