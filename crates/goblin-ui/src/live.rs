@@ -130,9 +130,9 @@ struct Row {
 fn row_of(m: &Message) -> Row {
     Row {
         id: m.id.clone(),
-        plain: m.role == Role::User
-            && m.origin == goblin_ipc::types::Origin::Gadget
-            && m.attachments.as_ref().map_or(true, Vec::is_empty),
+        // A stored gadget text can also be a card answer or a guarded draft.
+        // Only the local send knows it was an ordinary message.
+        plain: false,
         choices: m.choices.clone(),
         ..Row::default()
     }
@@ -2678,6 +2678,22 @@ mod tests {
             goblin_ipc::IpcError::new(code, "fixture"),
         ));
         p
+    }
+
+    #[test]
+    fn restored_gadget_text_cannot_prove_it_was_not_a_card_answer() {
+        for state in [MessageState::Failed, MessageState::Uncertain] {
+            let mut p = LiveProvider::new("/nonexistent");
+            let mut answer = msg("answer", Role::User, "yes", state);
+            answer.origin = goblin_ipc::types::Origin::Gadget;
+            answer.attachments = None;
+            p.upsert(&answer);
+            assert_eq!(p.turns[0].status, TurnStatus::Unconfirmed);
+            assert!(!p.resendable(0));
+            p.replace_history(vec![answer]);
+            assert_eq!(p.rows.len(), 1);
+            assert!(!p.resendable(0));
+        }
     }
 
     #[test]
