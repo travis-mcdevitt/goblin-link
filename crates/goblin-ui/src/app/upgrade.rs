@@ -156,9 +156,11 @@ impl App {
         if ask || ev.just_pressed(Button::B) {
             if let Some(notes) = self.upgrade.take() {
                 if ask {
+                    // The keyboard shows the end of one line. Keep the
+                    // question visible where the owner can edit it.
+                    let changes = notes.body.split_whitespace().collect::<Vec<_>>().join(" ");
                     self.composer = format!(
-                        "How can I try these changes in Goblin Link {TAG}?\n\n{}",
-                        notes.body
+                        "I updated to Goblin Link {TAG}. {changes} What should I try first?"
                     );
                     self.kb = KeyboardState::default();
                     self.keyboard_open = true;
@@ -317,7 +319,12 @@ mod tests {
         tap(&mut app, &mut ui, Button::Start);
         assert!(!app.keyboard_open);
         tap(&mut app, &mut ui, Button::A);
-        assert!(app.keyboard_open && app.composer.contains(TAG) && app.composer.contains(&body));
+        assert!(app.keyboard_open && app.composer.contains(TAG));
+        assert!(!app.composer.contains('\n'));
+        assert!(app
+            .composer
+            .contains(&body.split_whitespace().collect::<Vec<_>>().join(" ")));
+        assert!(app.composer.ends_with("What should I try first?"));
         assert_eq!(app.data.main_chat().len(), count);
         let draft = app.composer.clone();
         tap(&mut app, &mut ui, Button::Start);

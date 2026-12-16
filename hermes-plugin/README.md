@@ -47,8 +47,7 @@ and restart the gateway. That takes the plugin as it is on `main`, which may be 
 handheld's latest release. Keep the two close: a plugin and a handheld that speak different
 versions of the protocol refuse each other, and each says so.
 
-To run the plugin from the commit a release was built from (its release notes name the
-commit), install it with that commit:
+To match a handheld release, use the commit SHA from its GitHub tag.
 
 ```sh
 hermes plugins install https://github.com/travis-mcdevitt/goblin-link.git#hermes-plugin --force --ref <40-character commit SHA>

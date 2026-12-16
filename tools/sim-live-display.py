@@ -199,7 +199,8 @@ async def upgrade(directory):
                 print('start', file=fifo)
                 method, params = await asyncio.wait_for(sent.get(), 2)
                 assert method == 'chat.send' and params['chat'] == 'main'
-                assert tag in params['text'] and pak['changelog'][tag] in params['text']
+                changes = ' '.join(pak['changelog'][tag].split())
+                assert params['text'] == f'I updated to Goblin Link {tag}. {changes} What should I try first?'
                 assert not params.get('request')
                 print('quit', file=fifo)
                 assert await asyncio.wait_for(app.wait(), 2) == 0 and sent.empty()
