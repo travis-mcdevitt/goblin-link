@@ -25,6 +25,9 @@ async def exercise(tmp, audio):
     EXAMPLES["profile.list"]["result"]["profiles"][0].update(agent="muse", pairing_ref=pairing)
     discarded = []
     streams = asyncio.Queue()
+    refreshing = asyncio.Event()
+    resume = asyncio.Event()
+    resume.set()
     history = [message(1, "A small map"), message(2, "A second choice")]
 
     async def fake(reader, writer):
@@ -33,6 +36,9 @@ async def exercise(tmp, audio):
                 msg = json.loads(line)
                 method = msg["method"]
                 result = EXAMPLES.get(method, {}).get("result", {})
+                if method == "daemon.status" and not resume.is_set():
+                    refreshing.set()
+                    await resume.wait()
                 if method == "requests.list":
                     result = {"items": []}
                 if method == "chat.history":
@@ -122,6 +128,17 @@ async def exercise(tmp, audio):
                         await press("r1")  # A short tap cannot send a note.
                         assert takes[-1] == ["reply", True], takes
                     await press("x", "a", "b")
+                    before = len(takes)
+                    refreshing.clear()
+                    resume.clear()
+                    event = dict(seq=4412, event="link.state", data=dict(state="online", since=1760000000000))
+                    peer.write(json.dumps(event).encode() + b"\n")
+                    await peer.drain()
+                    await asyncio.wait_for(refreshing.wait(), 3)
+                    await press("start", "r1")
+                    resume.set()
+                    await asyncio.sleep(.6)
+                    assert len(takes) == before and len(sent) == count, (takes, sent)
                     if audio:
                         await hold(cancel=True)
                         await hold()  # Staging fails, typed text must survive.
@@ -159,6 +176,7 @@ async def exercise(tmp, audio):
                     await press("start", "start")
                     assert len(sent) == count + 1 and sent[-1] == sent[-2], sent
 
+                peer = await streams.get()
                 await reply("up", "A small map")
                 if audio:
                     print("quit", file=fifo)
@@ -177,8 +195,8 @@ async def exercise(tmp, audio):
                 # A replacement recipient cannot inherit the open Resend menu.
                 history[:] = [message(7, "A new map"), message(8, "Another choice")]
                 EXAMPLES["profile.list"]["result"]["profiles"][0].update(agent="hermes", pairing_ref="hermes-" + "2" * 32)
-                (await streams.get()).close()
-                await asyncio.wait_for(streams.get(), 6)
+                peer.close()
+                peer = await asyncio.wait_for(streams.get(), 6)
                 await asyncio.sleep(.6)
                 await press("start")
                 assert len(sent) == 3

@@ -1202,6 +1202,7 @@ impl App {
                 let started = if attach {
                     if self.keyboard_open
                         || self.check_messages()
+                        || self.data.message_owner().is_none()
                         || self.waiting_request().is_some()
                         || self.request_just_left()
                     {

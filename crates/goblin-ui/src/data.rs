@@ -343,6 +343,10 @@ pub trait DataProvider {
     fn message_owner(&self) -> Option<(&str, AgentKind, u64)> {
         None
     }
+    /// May retain an existing draft during refresh. Never authorizes an action.
+    fn message_draft_owner(&self) -> Option<(&str, AgentKind, u64)> {
+        self.message_owner()
+    }
     /// Stable across history pages. Simulated transcripts can use their index.
     fn message_id(&self, _index: usize) -> Option<&str> {
         None

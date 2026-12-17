@@ -302,7 +302,10 @@ impl App {
             changed = true;
         }
         if let Some(d) = &self.messages.draft {
-            if !d.matches(&*self.data) {
+            // A status refresh must not silently change R1 back to voice notes.
+            if d.chat != self.data.active_chat()
+                || self.data.message_draft_owner() != Some((&d.profile, d.agent, d.epoch))
+            {
                 self.clear_reply();
                 if let Some((_, saved)) = &mut self.renaming {
                     saved.clear();

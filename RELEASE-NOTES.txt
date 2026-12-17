@@ -1,13 +1,13 @@
 Device
-Press A on a message for actions. Reply quotes it. Press X to type and Start to send.
-You can retry failed texts. If delivery is uncertain, retrying may send a duplicate.
+Reply quotes a message. You can also retry failed texts.
+Press A for actions, X to type and Start to send. Retrying uncertain delivery may send a duplicate.
 Each profile can share these notes with its agent. Only Start sends the draft.
 
 Muse
+Muse replies can include audio. Incoming video is off by default.
 In Reply, hold R1 to attach audio. Start sends it with your text.
-Incoming video is off by default. Turn it on in Settings → Alerts → Live video.
-You send only audio. Muse’s media server can see your public IP address.
+Enable video in Settings → Alerts → Live video. You send only audio. Muse’s media server can see your public IP address.
 
 Hermes
-See progress in chat. Press Y to browse commands and skills, then Y to pin one.
-Update the Hermes plugin for the full list.
+Hermes shows progress in chat and supports pinned commands and skills.
+Press Y to browse, then Y to pin. Update the Hermes plugin for the full list.

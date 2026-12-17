@@ -1500,16 +1500,23 @@ impl DataProvider for LiveProvider {
         &self.turns
     }
     fn message_owner(&self) -> Option<(&str, crate::data::AgentKind, u64)> {
+        if self
+            .pending
+            .values()
+            .any(|k| matches!(k, Pending::Profiles | Pending::History(_) | Pending::Status))
+        {
+            return None;
+        }
+        self.message_draft_owner()
+    }
+    fn message_draft_owner(&self) -> Option<(&str, crate::data::AgentKind, u64)> {
         if self.client.is_none()
             || self.switching_profile
             || !self.paired_status
             || self.pending.values().any(|k| {
                 matches!(
                     k,
-                    Pending::Profiles
-                        | Pending::History(_)
-                        | Pending::Status
-                        | Pending::ProfileChange
+                    Pending::ProfileChange
                         | Pending::ProfileSwitch(_)
                         | Pending::ProfileSwitchStatus(_)
                         | Pending::PairStart
