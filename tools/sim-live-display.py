@@ -235,9 +235,12 @@ async def upgrade(directory, switch=None, agent="muse"):
                 base = 'https://github.com/travis-mcdevitt/goblin-link'
                 url = f'{base}/blob/{sha}/RELEASE-NOTES.txt' if sha else f'{base}/releases/tag/{tag}'
                 print('Expected draft link', url, flush=True)
+                sections = {part.splitlines()[0]: part.splitlines()[1]
+                            for part in pak['changelog'][tag].split('\n\n')}
+                summary = f"{sections['Device']} {sections[agent.title()]}"
                 assert params['text'] == (
-                    f'Hi {name}, I updated Goblin Link to {tag}. Read these release notes '
-                    f'so you know what changed in the app: {url} Focus on the changes that apply to our setup.')
+                    f'Hi {name}, I updated Goblin Link to {tag}. {summary} '
+                    f'Please read the release notes for our setup: {url}')
                 assert params['expected_pairing'] == key
                 assert not params.get('request')
                 # A refused guarded draft must not have a plain Resend shortcut.

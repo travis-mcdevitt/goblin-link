@@ -1,12 +1,13 @@
 Device
-Each profile can show what’s new. Draft a message to help your agent understand the update. Only Start sends it.
-Scroll to a message and press A for actions. If a message may have been sent, resending it could send it twice.
+Chat now supports replies to individual messages and retries for failed texts.
+Select a message and press A for actions. If delivery is uncertain, resending may deliver the message twice.
+Each profile shows what’s new and offers to share the release notes with its agent.
 
 Muse
-Experimental video calls are off by default. To try them, go to Settings → Alerts → Live video.
-Muse can send video. You send only audio. Muse’s media server can see your public IP address.
+Muse calls now offer incoming video, off by default.
+Turn it on in Settings → Alerts → Live video. You send only audio. Muse’s media server can see your public IP address.
 Ask Muse which buttons to use on your handheld.
 
 Hermes
-Press Y to see commands and skills. Press Y on one to pin it.
-Update the Hermes plugin for the full list.
+Hermes shows progress in chat and supports pinned commands and skills.
+Press Y to browse commands and skills, then Y on a favorite to pin it. Update the Hermes plugin for the full list.

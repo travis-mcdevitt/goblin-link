@@ -1,13 +1,12 @@
 # Experimental Muse Live video
 
-Stable packages exclude the direct media transport. Development prereleases
-can include experimental video with explicit owner review of the network path
-on the PR and approval in the protected release environment. Leave video out
-of stable builds until live interoperability and handheld performance are verified.
+Starting with v1.2.0, stable and development packages include incoming
+Muse video. Multi-turn calls and audio fallback were tested on the original
+TrimUI Brick. Other models are unverified.
 
 Video is off by default. Enabling it lets the media server selected by Muse
 see your public IP address. It receives microphone audio, never camera video.
-Follow-up speech may be missed. Captions and spoken hang-up are unavailable
+Captions and spoken hang-up are unavailable
 on this path. Use the end-call button to hang up.
 
 The daemon and UI must both be built with `live-video`. The profile switch
@@ -190,12 +189,12 @@ single-frame probe. The warm probe took about 50 ms. With synthetic
 Constrained Baseline input at 448 × 768 and approximately 1 Mbit/s, a
 paced minute produced all 1,500 frames. FFmpeg used 23.2 CPU seconds
 and reported 15,000 KiB peak RSS. The output went to a byte counter.
-This measured only decoding. The handheld still needs a full display,
-audio, sustained thermal and power check before enabling the feature.
+This measured only decoding. Sustained thermal and power use with the
+display and audio active have not been measured.
 
 ## Proposed Brick check, pending separate approval
 
-Keep the production feature off. The Office fixture is container-only.
+The Office fixture is container-only.
 Before a hardware session, review a separate foreground adapter using the
 same synthetic peer, generated microphone samples, isolated IPC and real
 low-volume playback. Require a free display, a private executable RAM

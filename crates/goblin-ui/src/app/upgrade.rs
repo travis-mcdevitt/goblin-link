@@ -205,6 +205,21 @@ fn section<'a>(facts: &'a str, heading: &str) -> Option<&'a str> {
     })
 }
 
+// The first line of each relevant section doubles as its short summary.
+// Keep the draft brief even if a later release uses longer paragraphs.
+fn highlights(facts: &str, kind: Option<crate::data::AgentKind>) -> String {
+    [
+        section(facts, "Device"),
+        kind.and_then(|k| section(facts, k.label())),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|part| part.lines().next())
+    .filter(|line| line.len() <= 96 && !line.contains("://"))
+    .map(|line| format!("{line} "))
+    .collect()
+}
+
 #[derive(PartialEq)]
 struct Audience {
     profile: String,
@@ -405,7 +420,8 @@ impl App {
                     format!("Hi {}, ", name.trim())
                 };
                 self.composer = format!(
-                    "{greeting}I updated Goblin Link to {TAG}. Read these release notes so you know what changed in the app: {} Focus on the changes that apply to our setup.", notes_url()
+                    "{greeting}I updated Goblin Link to {TAG}. {}Please read the release notes for our setup: {}",
+                    highlights(&notes.facts, shown.kind), notes_url()
                 );
                 self.kb = KeyboardState::default();
                 self.keyboard_open = true;
@@ -514,14 +530,14 @@ mod tests {
         // Quitting without dismissing must not count as a dismissal.
         assert_eq!(launch_state(&path, first, true).unwrap(), Launch::Updated);
         remember(&path, first).unwrap();
-        for tag in ["v0.1.1-dev.2", "v0.1.1-dev.10", "v0.1.2"] {
+        for tag in ["v0.1.1-dev.2", "v0.1.1-dev.10", "v1.2.0"] {
             assert_eq!(launch_state(&path, tag, false).unwrap(), Launch::Updated);
             remember(&path, tag).unwrap();
             assert_eq!(launch_state(&path, tag, true).unwrap(), Launch::Resume);
             assert_eq!(launch_state(&path, first, true).unwrap(), Launch::Quiet);
             assert_eq!(launch_state(&path, tag, true).unwrap(), Launch::Resume);
         }
-        assert_eq!(fs::read_to_string(&path).unwrap(), "v0.1.2\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v1.2.0\n");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -537,7 +553,7 @@ mod tests {
             &"x".repeat(5000),
         ] {
             fs::write(&path, invalid).unwrap();
-            assert_eq!(launch_state(&path, "v0.1.2", true).unwrap(), Launch::Quiet);
+            assert_eq!(launch_state(&path, "v1.2.0", true).unwrap(), Launch::Quiet);
         }
         fs::remove_file(&path).unwrap();
         let other = dir.path().join("other");
@@ -577,6 +593,16 @@ mod tests {
     }
 
     #[test]
+    fn draft_summaries_use_only_short_relevant_leads() {
+        let facts = "Device\nChat.\nDetails.\n\nMuse\nVideo.\nMore.\n\nHermes\nPins.\nMore.";
+        assert_eq!(highlights(facts, Some(AgentKind::Muse)), "Chat. Video. ");
+        assert_eq!(highlights(facts, Some(AgentKind::Hermes)), "Chat. Pins. ");
+        assert_eq!(highlights(facts, None), "Chat. ");
+        let long = format!("Device\n{}\n\nMuse\nhttps://example.org", "x".repeat(97));
+        assert!(highlights(&long, Some(AgentKind::Muse)).is_empty());
+    }
+
+    #[test]
     fn ask_only_drafts_start_sends_and_relaunch_stays_quiet() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(MARKER);
@@ -591,7 +617,8 @@ mod tests {
         assert!(app.keyboard_open && app.composer.contains(TAG));
         assert!(!app.composer.contains('\n'));
         assert!(body.contains("optional message helps your agent understand this app update"));
-        assert!(!app.composer.contains("Try video"));
+        assert!(app.composer.contains("After an update Try video"));
+        assert!(!app.composer.contains("Press Y"));
         assert_eq!(
             app.composer
                 .split_whitespace()
@@ -797,7 +824,9 @@ mod tests {
         let count = app.data.main_chat().len();
         tap(&mut app, &mut ui, Button::A);
         assert_eq!(app.data.main_chat().len(), count);
-        assert!(!app.composer.contains("Press Y") && !app.composer.contains("video"));
+        assert!(
+            app.composer.contains("After an update Press Y") && !app.composer.contains("video")
+        );
         tap(&mut app, &mut ui, Button::Start);
         assert_eq!(app.data.main_chat().len(), count + 1);
     }
