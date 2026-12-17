@@ -77,7 +77,7 @@ Step by step, with tokens, profiles and what to do when it fails: [docs/pairing.
 | L2 / R2 | Page through chat |
 | D-pad left | Your chats |
 | B | Back to the newest message, or to the main chat |
-| Y | Hermes: its commands, and Stop while it replies |
+| Y | Hermes: open Pinned. R1 switches tabs. Y pins or unpins. Stop appears first while Hermes replies. |
 | F2 | Muse: call; on a call, R1 mutes and F2 hangs up |
 | Menu | Settings, and the two ways out: stay connected, or disconnect |
 
@@ -158,8 +158,7 @@ The app and the daemon talk over a local socket: [docs/ipc.md](docs/ipc.md).
 ## Made with AI assistants
 
 This project is built with AI coding agents (Claude, by Anthropic, and Codex, by OpenAI).
-They work from issues in this repository and a second agent reviews each change. Releases
-are tried on a real TrimUI Brick by its author.
+They work from issues in this repository and a second agent reviews each change.
 
 ## Licence and credits
 

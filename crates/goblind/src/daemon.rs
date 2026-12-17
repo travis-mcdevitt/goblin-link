@@ -2225,7 +2225,9 @@ impl DaemonState {
              The active profile sets access. Use only registered commands within those limits.\n\n\
              ## Controls\n\n\
              Select shows the buttons for the current screen. In chat, press X to type and Start to send. \
-             Hold R1 to record a voice note and release to send. Press D-pad left for chats, A to select \
+             Outside Reply, hold R1 to record a voice note and release to send. \
+             In Reply, hold R1 to attach audio and press Start to send it with the quote. \
+             Press D-pad left for chats, A to select \
              and B to return to the newest message or main chat. Follow the buttons shown on a card.\n\n\
              ## Exit and recovery\n\n\
              Open Menu to leave the app and stay connected or disconnect. If the connection drops, \

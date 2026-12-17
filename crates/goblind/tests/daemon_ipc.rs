@@ -813,7 +813,18 @@ async fn device_guide_is_public_and_parameterless_even_with_access_off() {
         assert_eq!(r["payload"], json!({"format":"markdown", "guide":guide}));
         assert!(guide.starts_with("# ") && guide.len() <= 4096);
         assert!(guide.contains(about["payload"]["device"]["model"].as_str().unwrap()));
-        for fact in ["640", "480", "Select", "Menu", "disconnect", "reopen"] {
+        for fact in [
+            "640",
+            "480",
+            "Select",
+            "Menu",
+            "disconnect",
+            "reopen",
+            "Outside Reply",
+            "release to send",
+            "In Reply, hold R1 to attach audio",
+            "press Start to send it",
+        ] {
             assert!(guide.contains(fact), "{guide}");
         }
         for private in [

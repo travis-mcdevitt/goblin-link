@@ -39,20 +39,28 @@ for p in "$HERE"/platforms/*/platform.toml; do
     cp -rL "${p%/platform.toml}" "$OUT/platforms/"
 done
 chmod 755 "$OUT/launch.sh" "$OUT/start-daemon.sh" "$OUT/on-boot.sh" "$OUT/device-report.sh" "$OUT/bin/"* "$OUT/platforms/"*/hooks/*.sh 2>/dev/null || true
-(cd "$OUT" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS)
+(cd "$OUT" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | LC_ALL=C sort -k2 > SHA256SUMS)
 du -sh "$OUT"
 if [ "${1:-}" = "--zip" ]; then
     # A release archive as the Pak Store wants it: the pak's own contents at the top level
     # (no folder around them), named as pak.json's release_filename says.
     ZIP="$HERE/target/pak/Goblin.Link.pak.zip"
-    rm -f "$ZIP"
-    (cd "$OUT" && {
-        if command -v zip >/dev/null 2>&1; then
-            zip -q -r -X "$ZIP" . -x '.DS_Store' -x '__MACOSX/*' -x '.start-on-boot'
-        else
-            python3 -c "import shutil, sys; shutil.make_archive(sys.argv[1][:-4], 'zip', '.')" "$ZIP"
-        fi
-    })
+    # Fixed entry dates and order make repacking the same binaries reproducible.
+    python3 - "$OUT" "$ZIP" <<'PYTHON'
+from pathlib import Path
+import sys
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+
+root = Path(sys.argv[1])
+with ZipFile(sys.argv[2], "w") as archive:
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if not path.is_file() or {".DS_Store", "__MACOSX", ".start-on-boot"}.intersection(relative.parts):
+            continue
+        entry = ZipInfo(relative.as_posix())
+        entry.external_attr = (0o100755 if path.stat().st_mode & 0o111 else 0o100644) << 16
+        archive.writestr(entry, path.read_bytes(), compress_type=ZIP_DEFLATED)
+PYTHON
     ls -la "$ZIP"
 fi
 if [ "${1:-}" = "--install" ]; then
