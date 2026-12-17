@@ -46,7 +46,10 @@ with tempfile.TemporaryDirectory() as tmp:
     binaries.mkdir(parents=True)
     for name in ("goblind", "goblin-ui", "goblinctl", "goblin-nextui-power"):
         (binaries / name).write_text("fixture, never executed\n")
+    metadata = root / "packaging/nextui-pak/commands.d/.DS_Store"
+    metadata.write_text("local metadata")
     subprocess.run(["sh", root / "tools/package-pak.sh", "--zip"], check=True)
+    metadata.unlink()
     zip_path = root / "target/pak/Goblin.Link.pak.zip"
     first_zip = zip_path.read_bytes()
     pak = root / "target/pak/Goblin Link.pak"

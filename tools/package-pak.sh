@@ -39,7 +39,9 @@ for p in "$HERE"/platforms/*/platform.toml; do
     cp -rL "${p%/platform.toml}" "$OUT/platforms/"
 done
 chmod 755 "$OUT/launch.sh" "$OUT/start-daemon.sh" "$OUT/on-boot.sh" "$OUT/device-report.sh" "$OUT/bin/"* "$OUT/platforms/"*/hooks/*.sh 2>/dev/null || true
-(cd "$OUT" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | LC_ALL=C sort -k2 > SHA256SUMS)
+# Ignore local metadata and boot consent in both the checksum list and archive.
+(cd "$OUT" && find . \( -name .DS_Store -o -name __MACOSX -o -name .start-on-boot \) -prune -o \
+    -type f ! -path ./SHA256SUMS -exec sha256sum {} + | LC_ALL=C sort -k2 > SHA256SUMS)
 du -sh "$OUT"
 if [ "${1:-}" = "--zip" ]; then
     # A release archive as the Pak Store wants it: the pak's own contents at the top level
