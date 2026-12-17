@@ -16,6 +16,9 @@ use goblin_ui_kit::Button;
 pub enum Scripted {
     /// Press and release a button.
     Tap(Button),
+    /// Time a real hold through the input state machine.
+    R1Down,
+    R1Up,
     /// Leave the app.
     Quit,
 }
@@ -78,6 +81,8 @@ impl ScriptInput {
 /// Parses one command line.
 pub fn parse(s: &str) -> Option<Scripted> {
     let b = match s.to_ascii_lowercase().as_str() {
+        "r1-down" => return Some(Scripted::R1Down),
+        "r1-up" => return Some(Scripted::R1Up),
         "quit" => return Some(Scripted::Quit),
         "up" => Button::Up,
         "down" => Button::Down,

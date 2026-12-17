@@ -287,6 +287,27 @@
         "turn": "t-21"
       }
     },
+    "voice.reply_start": {
+      "params": {
+        "chat": "main",
+        "expected_pairing": "muse-00000000000000000000000000000001"
+      },
+      "result": {
+        "note": "v-2",
+        "max_seconds": 60
+      }
+    },
+    "voice.reply_send": {
+      "params": {
+        "note": "v-2",
+        "chat": "main",
+        "text": "“The map”",
+        "expected_pairing": "muse-00000000000000000000000000000001"
+      },
+      "result": {
+        "turn": "t-22"
+      }
+    },
     "voice.speak": {
       "params": {
         "message_id": "m-41"

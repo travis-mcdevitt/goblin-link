@@ -58,12 +58,16 @@ pub(super) struct Browser {
     selected: Option<Selection>,
     menu: Option<Menu>,
     draft: Option<Recipient>,
+    original: String,
+    pub attaching: bool,
+    pub audio: Option<String>,
     guard_until: u64,
 }
 
 impl Browser {
     pub fn clear_draft(&mut self) {
         self.draft = None;
+        self.original.clear();
     }
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
@@ -132,7 +136,7 @@ fn quote(text: &str) -> String {
             _ => c,
         });
     }
-    out.push_str("” ");
+    out.push_str("”\n");
     out
 }
 
@@ -285,9 +289,21 @@ impl App {
                 sel.index = i;
             }
         }
+        if self.messages.attaching
+            && (self
+                .messages
+                .draft
+                .as_ref()
+                .map_or(true, |d| !d.matches(&*self.data))
+                || self.waiting_request().is_some()
+                || self.data.call().is_some())
+        {
+            self.cancel_attachment();
+            changed = true;
+        }
         if let Some(d) = &self.messages.draft {
             if !d.matches(&*self.data) {
-                self.messages.clear_draft();
+                self.clear_reply();
                 if let Some((_, saved)) = &mut self.renaming {
                     saved.clear();
                 } else {
@@ -414,8 +430,9 @@ impl App {
             }
             self.messages.draft = Recipient::current(&*self.data);
             self.composer = quote(&turn.body);
-            self.kb = KeyboardState::default();
-            self.keyboard_open = true;
+            self.messages.original.clone_from(&self.composer);
+            self.focus_request = Some(1);
+            self.keyboard_open = false;
         } else {
             // Explicit new plain text, never an answer or a modification of the original.
             let text = turn.body.clone();
@@ -431,6 +448,17 @@ impl App {
         self.messages.guard_until = self.now_ms.saturating_add(400);
     }
 
+    pub(super) fn remove_audio(&mut self) {
+        if let Some(id) = self.messages.audio.take() {
+            self.data.discard_attachment(id);
+        }
+    }
+
+    pub(super) fn clear_reply(&mut self) {
+        self.remove_audio();
+        self.messages.clear_draft();
+    }
+
     pub(super) fn can_send_message_draft(&mut self) -> bool {
         let Some(d) = &self.messages.draft else {
             return true;
@@ -439,7 +467,47 @@ impl App {
             self.check_messages();
             return false;
         }
+        if self.messages.attaching
+            || (self.messages.audio.is_none()
+                && self
+                    .messages
+                    .original
+                    .trim()
+                    .starts_with(self.composer.trim()))
+        {
+            return false;
+        }
         self.waiting_request().is_none() && !self.request_just_left() && self.data.call().is_none()
+    }
+
+    pub(super) fn cancel_attachment(&mut self) {
+        self.messages.attaching = false;
+        if self.talk_button.take().is_some() {
+            let _ = self.data.ptt_stop(true);
+        }
+        if matches!(self.overlay, Overlay::Voice { .. }) {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    pub(super) fn poll_attachment(&mut self) -> bool {
+        let Some(result) = self.data.take_attachment() else {
+            return false;
+        };
+        if !std::mem::take(&mut self.messages.attaching) || !self.messages.has_draft() {
+            if let Ok(note) = result {
+                self.data.discard_attachment(note);
+            }
+            return false;
+        }
+        match result {
+            Ok(note) => {
+                self.messages.audio = Some(note);
+                self.messages.guard_until = self.now_ms.saturating_add(400);
+            }
+            Err(()) => self.show_toast(ToastKind::Error, "Recording failed", "Draft kept"),
+        }
+        true
     }
 
     pub(super) fn draw_message_menu(&mut self, p: &mut Painter, bounds: Rect) {

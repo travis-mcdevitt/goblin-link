@@ -70,9 +70,9 @@ Step by step, with tokens, profiles and what to do when it fails: [docs/pairing.
 | Button | In the chat |
 |---|---|
 | X | Type |
-| Hold R1 | Talk: sends a voice note when you let go |
+| Hold R1 | Send a voice note on release. In a Muse reply, attach audio for Start to send. |
 | Start | Send what you typed |
-| A | Select or open a message’s actions |
+| A | Open a message’s actions. Choose Reply, then X to type. |
 | Up / Down | Move through messages |
 | L2 / R2 | Page through chat |
 | D-pad left | Your chats |

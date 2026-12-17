@@ -148,6 +148,7 @@ pub struct DaemonState {
     call: Mutex<Option<(String, tokio::sync::mpsc::Sender<crate::call::CallCmd>)>>,
     /// The voice note being recorded, with its id.
     recording: Mutex<Option<(String, crate::voice::Recording)>>,
+    staged: Mutex<Option<ReplyAudio>>,
     /// The note that reached its longest and was sent without waiting for its button: the
     /// release that follows has nothing to stop, and is not an error.
     capped_note: Mutex<Option<String>>,
@@ -534,6 +535,20 @@ impl DaemonState {
     /// An app disconnected.
     pub fn ui_closed(&self, id: u64) {
         let mut clients = self.ui_clients.lock().unwrap();
+        let mut staged = self.staged.lock().unwrap();
+        if staged.as_ref().is_some_and(|a| a.owner == id) {
+            staged.take();
+        }
+        drop(staged);
+        {
+            let mut slot = self.recording.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|(_, rec)| rec.reply_owner == Some(id))
+            {
+                slot.take();
+            }
+        }
         if clients.remove(&id) && clients.is_empty() {
             if let Some((_, tx)) = self.call.lock().unwrap().as_ref() {
                 let tx = tx.clone();
@@ -583,7 +598,8 @@ impl DaemonState {
                 let (chat, request) = (rec.chat.clone(), rec.request.clone());
                 // Ended while the slot is still locked, so that the gain is restored before
                 // another note can start. Stopping the recorder takes a moment, no more.
-                let wav = if rec.at_limit() {
+                // A capped attachment is discarded, never sent as a voice note.
+                let wav = if rec.reply_owner.is_none() && rec.at_limit() {
                     rec.finish().ok().flatten()
                 } else {
                     drop(rec);
@@ -1284,6 +1300,7 @@ pub fn build_state(
         page_address: Mutex::new(None),
         call: Mutex::new(None),
         recording: Mutex::new(None),
+        staged: Mutex::new(None),
         capped_note: Mutex::new(None),
         speaker: Arc::new(crate::voice::Speaker::default()),
         speak_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2726,7 +2743,11 @@ impl DaemonState {
     ) -> Result<ChatSendResult, IpcError> {
         let answers = request.and_then(|shown| self.question_shown(chat, shown));
         let answers = answers.map(|(id, _)| id);
-        let payload = Payload::Voice { wav, secs };
+        let payload = Payload::Voice {
+            wav,
+            secs,
+            caption: String::new(),
+        };
         self.send_turn(chat, payload, None, answers.as_deref(), None)
             .await
     }
@@ -2747,10 +2768,12 @@ impl DaemonState {
 
         let text = match &payload {
             Payload::Text(t) => t.clone(),
+            Payload::Voice { caption, .. } if !caption.is_empty() => caption.clone(),
             Payload::Voice { secs, .. } => format!("Voice note · {secs} s"),
         };
         // What stands in for a voice note until the agent says what it heard.
-        let placeholder = matches!(payload, Payload::Voice { .. }).then(|| text.clone());
+        let placeholder = matches!(&payload, Payload::Voice { caption, .. } if caption.is_empty())
+            .then(|| text.clone());
         let text = text.as_str();
         let link = self
             .link()
@@ -2830,7 +2853,7 @@ impl DaemonState {
                     .insert(turn_id.clone(), before);
             }
             // A Hermes keeps no history to poll: what it heard comes with the turn instead.
-            if !user_mid.is_empty() && matches!(link, Link::Muse(_)) {
+            if placeholder.is_some() && !user_mid.is_empty() && matches!(link, Link::Muse(_)) {
                 self.fill_transcript(chat.to_owned(), user_mid.clone());
             }
         }
@@ -3717,10 +3740,23 @@ impl crate::call::CallObserver for CallEvents {
     }
 }
 
+// One bounded WAV in memory, never written to the card or returned over IPC.
+struct ReplyAudio {
+    owner: u64,
+    note: String,
+    chat: String,
+    wav: Vec<u8>,
+    secs: u64,
+}
+
 /// What a turn sends.
 pub(crate) enum Payload {
     Text(String),
-    Voice { wav: Vec<u8>, secs: u64 },
+    Voice {
+        wav: Vec<u8>,
+        secs: u64,
+        caption: String,
+    },
 }
 
 fn apply_turn_event(
@@ -3974,7 +4010,7 @@ impl Handler for DaemonHandler {
         let state = self.state.clone();
         async move {
             let ui_hello = matches!(&method, Method::Hello(p) if p.client == ClientKind::Ui);
-            let result = dispatch(state.clone(), method).await;
+            let result = dispatch_from(state.clone(), method, client.id).await;
             if ui_hello && result.is_ok() {
                 state.ui_opened(client.id);
             }
@@ -3989,7 +4025,16 @@ impl Handler for DaemonHandler {
     }
 }
 
+#[cfg(test)]
 async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcError> {
+    dispatch_from(state, method, 0).await
+}
+
+async fn dispatch_from(
+    state: Arc<DaemonState>,
+    method: Method,
+    client: u64,
+) -> Result<Value, IpcError> {
     match method {
         Method::Hello(_) => reply(&HelloResult {
             daemon_version: state.version.clone(),
@@ -4532,14 +4577,69 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
             reply(&ChatSuggestResult { chat })
         }
 
-        Method::VoicePttStart(p) => {
+        Method::VoiceReplySend(p) => {
+            if p.text.trim().is_empty()
+                || !p.expected_pairing.starts_with("muse-")
+                || state.startup_pairing.as_deref() != Some(&p.expected_pairing)
+            {
+                return Err(IpcError::new(ErrorCode::BadRequest, "Invalid voice reply"));
+            }
+            // Consume once before any network await, including an ambiguous outcome.
+            let audio = {
+                let mut slot = state.staged.lock().unwrap();
+                if !slot
+                    .as_ref()
+                    .is_some_and(|a| a.owner == client && a.note == p.note && a.chat == p.chat)
+                {
+                    return Err(unavailable("reply recording"));
+                }
+                slot.take().ok_or_else(|| unavailable("reply recording"))?
+            };
+            let payload = Payload::Voice {
+                wav: audio.wav,
+                secs: audio.secs,
+                caption: p.text,
+            };
+            reply(
+                &state
+                    .send_turn(&p.chat, payload, None, None, Some(&p.expected_pairing))
+                    .await?,
+            )
+        }
+        start @ (Method::VoicePttStart(_) | Method::VoiceReplyStart(_)) => {
+            let (p, owner) = match start {
+                Method::VoicePttStart(p) if p.mode == PttMode::Note => (p, None),
+                Method::VoiceReplyStart(p)
+                    if p.expected_pairing.starts_with("muse-")
+                        && state.startup_pairing.as_deref() == Some(&p.expected_pairing)
+                        && matches!(state.link(), Some(Link::Muse(_))) =>
+                {
+                    (
+                        VoicePttStartParams {
+                            chat: p.chat,
+                            mode: PttMode::Note,
+                            request: None,
+                        },
+                        Some(client),
+                    )
+                }
+                _ => return Err(unavailable("recording mode")),
+            };
+            // Serialize a reply capture with UI disconnect. A delayed request
+            // must not reopen the mic after its composing window has gone.
+            let _ui = if let Some(id) = owner {
+                let clients = state.ui_clients.lock().unwrap();
+                if !clients.contains(&id) {
+                    return Err(unavailable("reply recording"));
+                }
+                Some(clients)
+            } else {
+                None
+            };
             // Hold the call lock until recording starts, in the same order as call start.
             let call = state.call.lock().unwrap();
             if call.is_some() {
                 return Err(IpcError::new(ErrorCode::Busy, "on a call"));
-            }
-            if p.mode == PttMode::Dictate {
-                return Err(unavailable("dictation"));
             }
             validate_chat_id(&p.chat)
                 .map_err(|_| IpcError::new(ErrorCode::BadRequest, "invalid chat id"))?;
@@ -4555,8 +4655,13 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
             state.speaker.stop();
             let mut rec = crate::voice::start_capture(&platform, &p.chat)
                 .map_err(|e| IpcError::new(ErrorCode::Unavailable, e))?;
+            rec.reply_owner = owner;
             rec.request = p.request;
-            let note = format!("n-{}", now_millis());
+            let note = if owner.is_some() {
+                crate::backend::random_uuid()
+            } else {
+                format!("n-{}", now_millis())
+            };
             log::info!("voice note {note} recording");
             let level = rec.level.clone();
             *slot = Some((note.clone(), rec));
@@ -4582,10 +4687,25 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
             })
         }
         Method::VoicePttStop(p) => {
+            if p.cancel {
+                let mut slot = state.staged.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|a| a.owner == client && a.note == p.note)
+                {
+                    slot.take();
+                    return reply(&VoicePttStopResult::default());
+                }
+            }
             let taken = {
                 let mut slot = state.recording.lock().unwrap();
                 match slot.as_ref() {
-                    Some((id, _)) if *id == p.note => slot.take(),
+                    Some((id, rec))
+                        if *id == p.note
+                            && rec.reply_owner.map_or(true, |owner| owner == client) =>
+                    {
+                        slot.take()
+                    }
                     _ => None,
                 }
             };
@@ -4599,6 +4719,11 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
                 return Err(IpcError::new(ErrorCode::NotFound, "no such recording"));
             };
             let (chat, request) = (rec.chat.clone(), rec.request.clone());
+            let attachment = rec.reply_owner.is_some();
+            // Release can beat the meter's next check of the same deadline.
+            if attachment && rec.at_limit() && !p.cancel {
+                return Err(IpcError::new(ErrorCode::BadRequest, "recording time limit"));
+            }
             let secs = rec.elapsed().as_secs().max(1);
             let wav = tokio::task::spawn_blocking(move || rec.finish())
                 .await
@@ -4610,11 +4735,33 @@ async fn dispatch(state: Arc<DaemonState>, method: Method) -> Result<Value, IpcE
             let Some(wav) = wav else {
                 return Err(IpcError::new(ErrorCode::BadRequest, "too short to send"));
             };
+            if attachment {
+                let clients = state.ui_clients.lock().unwrap();
+                if !clients.contains(&client) || wav.len() > 2 * 1024 * 1024 {
+                    return Err(unavailable("reply recording"));
+                }
+                let mut staged = state.staged.lock().unwrap();
+                if staged.as_ref().is_some_and(|a| a.owner != client) {
+                    return Err(IpcError::new(ErrorCode::Busy, "Reply recording busy"));
+                }
+                *staged = Some(ReplyAudio {
+                    owner: client,
+                    note: p.note.clone(),
+                    chat,
+                    wav,
+                    secs,
+                });
+                return reply(&VoicePttStopResult {
+                    staged: Some(p.note),
+                    ..Default::default()
+                });
+            }
             log::info!("voice note: {} s, {} bytes", secs, wav.len());
             let sent = state
                 .voice_note_send(&chat, wav, secs, request.as_deref())
                 .await?;
             reply(&VoicePttStopResult {
+                staged: None,
                 turn: Some(sent.turn),
                 text: None,
             })
@@ -5818,6 +5965,167 @@ mod voice_tests {
             Some(("note".into(), crate::voice::Recording::finished_for_test()));
         assert!(!state.recording_active("note"));
         assert!(state.recording.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn reply_recording_cannot_outlive_its_ui_or_use_an_unknown_mode() {
+        let (_tmp, state) = state();
+        state.ui_opened(1);
+        state.ui_opened(2);
+        *state.recording.lock().unwrap() =
+            Some(("capture".into(), crate::voice::Recording::reply_for_test(1)));
+        state.ui_closed(1);
+        assert!(state.recording.lock().unwrap().is_none());
+        for mode in [PttMode::Unknown, PttMode::Dictate] {
+            let err = dispatch_from(
+                state.clone(),
+                Method::VoicePttStart(VoicePttStartParams {
+                    chat: "main".into(),
+                    mode,
+                    request: None,
+                }),
+                2,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.message, "recording mode: not available");
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_reply_is_local_until_a_single_bound_send() {
+        use base64::Engine;
+        use goblin_store::profiles::{Pairing, Secret};
+        use muse_link::testsupport::{Script, SimVm};
+        let (_tmp, mut state) = state();
+        let profile = state.profiles.profile("test").unwrap();
+        let pair = Pairing::new(Secret::new("fake"), Secret::new("synthetic"), 1);
+        profile.save_new_pairing(&pair).unwrap();
+        let key = profile.pairing_ref().unwrap();
+        Arc::get_mut(&mut state).unwrap().startup_pairing = Some(key.clone());
+        let sim = SimVm::start(Script::default()).await;
+        let mut cfg =
+            muse_link::SessionConfig::new(sim.host(), "vm-1", "synthetic", state.device());
+        cfg.insecure_plaintext = true;
+        let peer = state.clone();
+        tokio::spawn(async move {
+            crate::service::run_one_session(&peer, cfg).await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), sim.wait_registered())
+            .await
+            .unwrap();
+        state.ui_opened(7);
+        let stop = |cancel| {
+            Method::VoicePttStop(VoicePttStopParams {
+                note: "take".into(),
+                cancel,
+            })
+        };
+        let capture = || {
+            *state.recording.lock().unwrap() =
+                Some(("take".into(), crate::voice::Recording::reply_for_test(7)));
+        };
+        capture();
+        assert!(dispatch_from(state.clone(), stop(false), 8).await.is_err());
+        assert_eq!(
+            dispatch_from(state.clone(), stop(false), 7).await.unwrap(),
+            json!({"staged":"take"})
+        );
+        assert!(sim.last_chat().is_none());
+        assert!(dispatch_from(state.clone(), stop(true), 8).await.is_err());
+        dispatch_from(state.clone(), stop(true), 7).await.unwrap();
+        assert!(state.staged.lock().unwrap().is_none());
+        capture();
+        dispatch_from(state.clone(), stop(false), 7).await.unwrap();
+        let body = "“The map”\nShow the bridge";
+        let send = |chat: &str, k: &str| {
+            Method::VoiceReplySend(VoiceReplySendParams {
+                note: "take".into(),
+                chat: chat.into(),
+                text: body.into(),
+                expected_pairing: k.into(),
+            })
+        };
+        assert!(dispatch_from(state.clone(), send("main", &key), 8)
+            .await
+            .is_err());
+        assert!(dispatch_from(state.clone(), send("side", &key), 7)
+            .await
+            .is_err());
+        assert!(dispatch_from(state.clone(), send("main", "muse-other"), 7)
+            .await
+            .is_err());
+        assert!(sim.last_chat().is_none());
+        let (a, b) = tokio::join!(
+            dispatch_from(state.clone(), send("main", &key), 7),
+            dispatch_from(state.clone(), send("main", &key), 7)
+        );
+        assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+        let post = sim.last_chat().unwrap();
+        assert_eq!(post["message"], body);
+        let items = post["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], json!({"type":"text","text":body}));
+        assert_eq!(items[1]["mime_type"], "audio/wav");
+        let wav = base64::engine::general_purpose::STANDARD
+            .decode(items[1]["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(wav.len(), 64044);
+        assert_eq!(state.message_text("u1").as_deref(), Some(body));
+        capture();
+        dispatch_from(state.clone(), stop(false), 7).await.unwrap();
+        profile.save_new_pairing(&pair).unwrap();
+        assert!(dispatch_from(state.clone(), send("main", &key), 7)
+            .await
+            .is_err());
+        assert_eq!(
+            sim.requests()
+                .iter()
+                .filter(|(_, p)| p == "/chat/stream")
+                .count(),
+            1
+        );
+        capture();
+        dispatch_from(state.clone(), stop(false), 7).await.unwrap();
+        state.ui_closed(7);
+        assert!(state.staged.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_attachment_at_its_limit_is_never_sent() {
+        let (_tmp, state) = state();
+        let mut rec = crate::voice::Recording::at_limit_for_test();
+        rec.reply_owner = Some(0);
+        *state.recording.lock().unwrap() = Some(("local".into(), rec));
+        assert_eq!(state.put_away_recording("local"), Some(NoteState::Failed));
+        assert!(state.capped_note.lock().unwrap().is_none());
+        assert!(state.recording.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn releasing_capped_audio_before_the_meter_discards_it_too() {
+        let (_tmp, state) = state();
+        for cancel in [false, true] {
+            let mut rec = crate::voice::Recording::at_limit_for_test();
+            rec.reply_owner = Some(0);
+            *state.recording.lock().unwrap() = Some(("local".into(), rec));
+            let result = dispatch(
+                state.clone(),
+                Method::VoicePttStop(goblin_ipc::types::VoicePttStopParams {
+                    note: "local".into(),
+                    cancel,
+                }),
+            )
+            .await;
+            if cancel {
+                assert_eq!(result.unwrap(), serde_json::json!({}));
+            } else {
+                assert_eq!(result.unwrap_err().message, "recording time limit");
+            }
+            assert!(state.capped_note.lock().unwrap().is_none());
+            assert!(state.recording.lock().unwrap().is_none());
+        }
     }
 
     /// A note that ran its whole length is put away too, on the way to being sent (here

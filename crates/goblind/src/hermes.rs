@@ -164,6 +164,12 @@ impl Link {
     ) -> Result<(String, Turn), IpcError> {
         let payload = match (payload, answers) {
             (Payload::Text(t), _) => hermes_link::Payload::Text(t),
+            (Payload::Voice { caption, .. }, _) if !caption.is_empty() => {
+                return Err(IpcError::new(
+                    ErrorCode::Unavailable,
+                    "Hermes replies are text only",
+                ));
+            }
             (Payload::Voice { wav, .. }, None) => hermes_link::Payload::Voice(wav),
             (Payload::Voice { wav, .. }, Some(prompt)) => {
                 hermes_link::Payload::VoiceAnswer(wav, prompt)

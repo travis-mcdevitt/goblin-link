@@ -804,6 +804,7 @@ impl App {
         }
         changed |= self.discard_stale_upgrade_draft();
         changed |= self.check_messages();
+        changed |= self.poll_attachment();
         if std::mem::take(&mut self.want_older) && self.data.load_older() {
             changed = true;
         }
@@ -1074,6 +1075,7 @@ impl App {
             Some(crate::data::NoteEnd::Sent) | None => {}
         }
         if self.data.take_note_end() {
+            self.messages.attaching = false;
             self.talk_button = None;
             if matches!(self.overlay, Overlay::Voice { .. }) {
                 self.overlay = Overlay::None;
@@ -1135,6 +1137,15 @@ impl App {
             }
         }
 
+        // Keep the destination and draft stable until the attachment is ready.
+        if self.messages.attaching {
+            if ev.just_pressed(Button::B) {
+                self.cancel_attachment();
+                ui.mascot.set_state(goblin_ui_kit::MascotState::Idle);
+            }
+            return;
+        }
+
         // Consume a second press even when the menu has already gone away.
         if self.messages.guarded(ev, self.now_ms) {
             return;
@@ -1172,13 +1183,44 @@ impl App {
                 return;
             }
         }
+        if ev.just_pressed(Button::B)
+            && self.messages.audio.is_some()
+            && self.active() == Screen::Chat
+            && !self.keyboard_open
+            && self.waiting_request().is_none()
+            && self.data.call().is_none()
+        {
+            self.remove_audio();
+            return;
+        }
         if talk {
             if ev.just_pressed(ev.button) && self.talk_button.is_none() {
                 // A note begun away from the chat answers no card: none was on screen.
                 let seen = self.card_seen.as_deref();
                 let seen = seen.filter(|_| self.active() == Screen::Chat);
-                match self.data.ptt_start(seen) {
+                let attach = self.messages.has_draft() && self.active() == Screen::Chat;
+                let started = if attach {
+                    if self.keyboard_open
+                        || self.check_messages()
+                        || self.waiting_request().is_some()
+                        || self.request_just_left()
+                    {
+                        return;
+                    }
+                    if self.data.agent_kind() != Some(crate::data::AgentKind::Muse) {
+                        self.show_toast(ToastKind::Info, "Text reply", "Press X to type");
+                        return;
+                    }
+                    if self.messages.audio.is_some() {
+                        return;
+                    }
+                    self.data.start_attachment()
+                } else {
+                    self.data.ptt_start(seen)
+                };
+                match started {
                     Ok(()) => {
+                        self.messages.attaching = attach;
                         self.talk_button = Some(ev.button);
                         self.talk_start_ms = self.now_ms;
                     }
@@ -1463,7 +1505,13 @@ impl App {
     /// The buttons over the composer: the answers to a waiting request, or else the replies
     /// Muse suggested. Muse's suggestions never stand in for an answer to a request.
     fn answer_pills(&self) -> Vec<String> {
-        Self::pills(self.chat_request(), || self.data.quick_replies())
+        Self::pills(self.chat_request(), || {
+            if self.messages.has_draft() {
+                Vec::new()
+            } else {
+                self.data.quick_replies()
+            }
+        })
     }
 
     /// The words on the buttons over the composer: a request's answers, or else `replies`.
@@ -1619,6 +1667,14 @@ impl App {
             self.overlay = Overlay::None;
         }
         ui.mascot.set_state(goblin_ui_kit::MascotState::Idle);
+        if self.messages.attaching {
+            let result = self.data.ptt_stop(cancel);
+            self.messages.attaching = !cancel && result.is_ok();
+            if result.is_err() {
+                self.show_toast(ToastKind::Error, "Recording failed", "Draft kept");
+            }
+            return;
+        }
         match self.data.ptt_stop(cancel) {
             Ok(()) if !cancel => {
                 ui.mascot.set_state(goblin_ui_kit::MascotState::Thinking);
@@ -2026,7 +2082,7 @@ impl App {
         }
         type_key(&mut self.kb, &mut self.composer, ev);
         if self.renaming.is_none() && self.composer.is_empty() {
-            self.messages.clear_draft();
+            self.clear_reply();
             self.upgrade_draft = None;
         }
     }
@@ -2182,14 +2238,20 @@ impl App {
             return;
         }
         let text = std::mem::take(&mut self.composer);
-        let sent = if let Some((key, epoch)) = &self.upgrade_draft {
+        let sent = if let Some(note) = &self.messages.audio {
+            let result = self.data.send_attachment(note, &text);
+            if result.is_ok() {
+                self.messages.audio = None;
+            }
+            self.finish_send(result, ui)
+        } else if let Some((key, epoch)) = &self.upgrade_draft {
             let result = self.data.send_update(&text, key, *epoch);
             self.finish_send(result, ui)
         } else {
             self.send_text(&text, ui)
         };
         if sent {
-            self.messages.clear_draft();
+            self.clear_reply();
             self.upgrade_draft = None;
         } else {
             self.composer = text; // keep what the user typed so they can retry
@@ -2248,7 +2310,7 @@ impl App {
                         }
                         let text = pills[(id - 100) as usize].clone();
                         self.send_text(&text, ui);
-                    } else if id == 1 {
+                    } else if id == 1 && !self.messages.has_draft() {
                         self.keyboard_open = true;
                     }
                 }
@@ -2375,7 +2437,7 @@ impl App {
                 self.keyboard_open = false;
                 self.composer.clear();
                 self.upgrade_draft = None;
-                self.messages.clear_draft();
+                self.clear_reply();
                 self.data.switch_profile(&name).map(|()| {
                     self.show_toast(ToastKind::Info, "Switching profile", &name);
                     self.open_chat(MAIN_CHAT);
@@ -3378,7 +3440,8 @@ impl App {
                         bounds.w,
                         kbh,
                     );
-                    p.keyboard(kb_rect, &self.kb, &self.composer);
+                    let draft = self.composer.replace('\n', " ");
+                    p.keyboard(kb_rect, &self.kb, &draft);
                 }
             }
             Overlay::Voice {
@@ -3402,6 +3465,7 @@ impl App {
                         *level,
                         // Away from the chat only F1 talks.
                         self.talk_button.unwrap_or(Button::F1),
+                        false,
                     );
                 }
             }
@@ -3869,7 +3933,14 @@ impl App {
                     )
                 }
                 Overlay::Voice { .. } => Hints::new()
-                    .add(Button::F1, "Release to send")
+                    .add(
+                        self.talk_button.unwrap_or(Button::F1),
+                        if self.messages.attaching {
+                            "Release to add"
+                        } else {
+                            "Release to send"
+                        },
+                    )
                     .add(Button::B, "Discard"),
                 _ => Hints::new().add(Button::B, "Cancel"),
             };
@@ -3878,19 +3949,42 @@ impl App {
         // Y = its second, L2/R2 = scroll, Menu = Settings or leave. Only what works is listed.
         match active {
             Screen::Chat => {
+                if self.messages.attaching {
+                    return Hints::new().add(Button::B, "Cancel");
+                }
+                let reply = self.messages.has_draft();
+                let can_record = !reply
+                    || (self.data.agent_kind() == Some(crate::data::AgentKind::Muse)
+                        && self.messages.audio.is_none());
                 if self.messages.focused().is_some() {
-                    return Hints::new()
+                    let h = Hints::new()
                         .add(Button::Up, "")
                         .add(Button::Down, "Messages")
                         .add(Button::L2, "")
                         .add(Button::R2, "Page")
                         .add(Button::A, "Actions")
-                        .add(Button::B, "Newest")
-                        .add(Button::R1, "Hold to talk")
-                        .add(Button::X, "Type");
+                        .add(Button::B, "Newest");
+                    let h = if can_record {
+                        h.add(
+                            Button::R1,
+                            if reply {
+                                "Hold for audio"
+                            } else {
+                                "Hold to talk"
+                            },
+                        )
+                    } else {
+                        h
+                    };
+                    return h.add(Button::X, "Type");
                 }
                 let mut h = Hints::new();
-                if self.chat_scrolled_back() {
+                if self.messages.audio.is_some()
+                    && self.chat_request().is_none()
+                    && self.data.call().is_none()
+                {
+                    h = h.add(Button::B, "Remove audio");
+                } else if self.chat_scrolled_back() {
                     h = h.add(Button::B, "Newest");
                 } else if self.data.active_chat() != MAIN_CHAT {
                     h = h.add(Button::B, "Main chat");
@@ -3908,9 +4002,21 @@ impl App {
                 // A Hermes has no calls; it has commands instead (Y), unless a request's
                 // answers are using that button.
                 let hermes = self.data.agent_kind() == Some(crate::data::AgentKind::Hermes);
-                let h = h
-                    .add(Button::Left, "Left: chats")
-                    .add(Button::R1, if on_call { "Mute" } else { "Hold to talk" });
+                let h = h.add(Button::Left, "Left: chats");
+                let h = if on_call || can_record {
+                    h.add(
+                        Button::R1,
+                        if on_call {
+                            "Mute"
+                        } else if self.messages.has_draft() {
+                            "Hold for audio"
+                        } else {
+                            "Hold to talk"
+                        },
+                    )
+                } else {
+                    h
+                };
                 let h = if hermes {
                     if self.chat_request().is_some() {
                         h

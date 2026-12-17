@@ -48,6 +48,8 @@ pub struct Recording {
     pub chat: String,
     /// The card the app showed in that chat as the owner began (`voice.ptt_start`).
     pub request: Option<String>,
+    /// Only this UI connection may stage the take. It never auto-sends.
+    pub(crate) reply_owner: Option<u64>,
 }
 
 /// Starts recording on the platform's capture device.
@@ -108,6 +110,7 @@ pub fn start_capture(platform: &Platform, chat: &str) -> Result<Recording, Strin
         use_ch: audio.capture_use,
         chat: chat.to_owned(),
         request: None,
+        reply_owner: None,
     })
 }
 
@@ -139,6 +142,15 @@ impl Recording {
     }
 
     #[cfg(test)]
+    pub(crate) fn reply_for_test(owner: u64) -> Self {
+        let mut rec = Self::finished_for_test();
+        rec.started = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        rec.reader = Some(std::thread::spawn(|| vec![1u8; RATE as usize * 4]));
+        rec.reply_owner = Some(owner);
+        rec
+    }
+
+    #[cfg(test)]
     pub(crate) fn finished_for_test() -> Self {
         let mut child = Command::new("/bin/true").spawn().unwrap();
         child.wait().unwrap();
@@ -152,6 +164,7 @@ impl Recording {
             use_ch: CaptureUse::Left,
             chat: "main".into(),
             request: None,
+            reply_owner: None,
         }
     }
 

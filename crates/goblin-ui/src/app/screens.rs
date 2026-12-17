@@ -686,7 +686,7 @@ pub fn chat(
             composer_row.w,
             m.row,
         );
-        p.recorder_bar(bar, elapsed_ms, cap_ms, level, button);
+        p.recorder_bar(bar, elapsed_ms, cap_ms, level, button, history.attaching);
     } else if !keyboard_open {
         if let Some((item, fit)) = request {
             let (head, facts) = (&item.heading, &item.facts);
@@ -725,17 +725,57 @@ pub fn chat(
         let strip = Rect::new(body.x, transcript.bottom() + card_h, body.w, strip_h);
         // The reply choices and the composer: one piece, redrawn when what it shows or
         // what is focused in it changes. Its focus targets are registered every frame.
+        let replying = history.has_draft() && request.is_none();
+        let (quoted, draft) = if replying {
+            composer.split_once('\n').unwrap_or(("", composer))
+        } else {
+            ("", composer)
+        };
         let strip_key = strip_key(
             composer,
             quick,
             request.map(|(item, _)| item),
             focused_now,
             data.call().is_some(),
-            layout_key,
+            layout_key
+                ^ u64::from(replying)
+                ^ (u64::from(history.attaching) << 1)
+                ^ (u64::from(history.audio.is_some()) << 2),
         );
         p.sprite(strip_key, strip, true, |p, strip| {
             // Quick-reply chips row.
             let (chips_row, composer_row) = strip.inset(pad, pad * 0.5).split_top(m.row * 0.9);
+            if replying {
+                let label = if history.attaching {
+                    "Attaching…  B Cancel"
+                } else if history.audio.is_some() {
+                    "Voice attached"
+                } else if data.call().is_none()
+                    && data.agent_kind() == Some(crate::data::AgentKind::Muse)
+                {
+                    "Hold R1 for audio"
+                } else {
+                    ""
+                };
+                let w = p.measure(label, TextRole::Caption);
+                let y = chips_row.cy() - m.caption * 0.65;
+                p.line(
+                    quoted,
+                    TextRole::Caption,
+                    chips_row.x,
+                    y,
+                    (chips_row.w - w - pad).max(0.0),
+                    p.theme.pal.text,
+                );
+                p.line(
+                    label,
+                    TextRole::Caption,
+                    chips_row.right() - w,
+                    y,
+                    w + 1.0,
+                    p.theme.pal.text_muted,
+                );
+            }
             let mut cx = chips_row.x;
             let chip_h = m.row * 0.72;
             for (i, q) in quick.iter().enumerate() {
@@ -788,7 +828,10 @@ pub fn chat(
             let kw = p.keycap(Button::X, kx, comp.cy(), kh);
             let tx = kx + kw + pad * 0.6;
             // Right side: Start + send when there is a draft, otherwise F1 + mic.
-            let right_w = if composer.is_empty() && data.call().is_some() {
+            let right_w = if (replying
+                && ((draft.trim().is_empty() && history.audio.is_none()) || history.attaching))
+                || (composer.is_empty() && data.call().is_some())
+            {
                 // On a call F1 mutes (shown with the call's controls), so no voice note here.
                 pad
             } else if composer.is_empty() {
@@ -811,7 +854,17 @@ pub fn chat(
                 ic + sw + pad * 1.5
             };
             let text_w = comp.right() - right_w - tx;
-            if composer.is_empty() {
+            if replying {
+                let body = draft.replace('\n', " ");
+                p.line(
+                    if body.is_empty() { "Reply" } else { &body },
+                    TextRole::Body,
+                    tx,
+                    comp.cy() - m.body * 0.65,
+                    text_w,
+                    p.theme.pal.text,
+                );
+            } else if composer.is_empty() {
                 let mw = p.line(
                     "Message",
                     TextRole::Body,

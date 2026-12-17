@@ -77,6 +77,7 @@ enum Pending {
     PttStart,
     /// `voice.ptt_stop`.
     PttStop,
+    Attachment(String),
     /// `chat.stop`.
     Stop,
     /// `voice.call_start`.
@@ -160,6 +161,8 @@ pub struct LiveProvider {
     /// confirmed the start (then it is stopped as soon as the id arrives).
     ptt_note: Option<String>,
     ptt_starting: bool,
+    attaching: bool,
+    attachment: Option<Result<String, ()>>,
     ptt_release: Option<bool>,
     ended_note: Option<String>,
     note_failed: bool,
@@ -270,6 +273,8 @@ impl LiveProvider {
             active: MAIN_CHAT.into(),
             ptt_note: None,
             ptt_starting: false,
+            attaching: false,
+            attachment: None,
             ptt_release: None,
             ended_note: None,
             note_failed: false,
@@ -397,6 +402,11 @@ impl LiveProvider {
             self.video = None;
         }
         self.client = None;
+        self.ptt_starting = false;
+        self.ptt_release = None;
+        self.ptt_note = None;
+        self.attaching = false;
+        self.attachment = None;
         // Whether a note on its way arrived will not be heard now: stop waiting for it.
         self.discarded_note = None;
         if self.self_sent_note.take().is_some() {
@@ -455,17 +465,75 @@ impl LiveProvider {
         }
     }
 
+    fn start_take(&mut self, request: Option<&str>, attach: bool) -> Result<(), String> {
+        self.online()?;
+        let recipient = if attach {
+            Some(self.muse_recipient()?)
+        } else {
+            None
+        };
+        if self.ptt_note.is_some()
+            || self.ptt_starting
+            || self
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::Attachment(_)))
+        {
+            return Err("Recording busy".into());
+        }
+        self.attaching = attach;
+        self.ended_note = None;
+        self.discarded_note = None;
+        self.note_failed = false;
+        self.ptt_starting = true;
+        self.ptt_release = None;
+        let sent = if let Some(expected_pairing) = recipient {
+            self.request(
+                goblin_ipc::types::VoiceReplyStartParams {
+                    chat: self.active.clone(),
+                    expected_pairing,
+                },
+                Pending::PttStart,
+            )
+        } else {
+            self.request(
+                goblin_ipc::types::VoicePttStartParams {
+                    chat: self.active.clone(),
+                    mode: goblin_ipc::types::PttMode::Note,
+                    request: request.map(str::to_owned),
+                },
+                Pending::PttStart,
+            )
+        };
+        if sent.is_err() {
+            self.ptt_starting = false;
+        }
+        sent
+    }
+
+    fn muse_recipient(&self) -> Result<String, String> {
+        self.update_target()
+            .map(|(key, _)| key)
+            .filter(|key| key.starts_with("muse-"))
+            .map(str::to_owned)
+            .ok_or_else(|| "No paired Muse".into())
+    }
+
     fn send_chat(
         &mut self,
         text: &str,
         request: Option<&str>,
         expected_pairing: Option<String>,
+        attachment: Option<&str>,
     ) -> Result<(), String> {
         if self.client.is_none() {
             return Err(self
                 .connect_error
                 .clone()
                 .unwrap_or_else(|| "Goblin Link service offline".into()));
+        }
+        if attachment.is_some() && expected_pairing.is_none() {
+            return Err("Missing reply recipient".into());
         }
         self.local_seq += 1;
         // The pills answered Muse's last reply; the daemon clears them too.
@@ -484,15 +552,28 @@ impl LiveProvider {
         );
         // A refused update or card answer must never become an unguarded resend.
         let plain = request.is_none() && expected_pairing.is_none();
-        let sent = self.send(
-            ChatSendParams {
-                expected_pairing,
-                chat: self.active.clone(),
-                text: text.to_owned(),
-                request: request.map(str::to_owned),
-            },
-            Pending::Send { local_id, plain },
-        );
+        let pending = Pending::Send { local_id, plain };
+        let sent = if let (Some(note), Some(key)) = (attachment, expected_pairing.as_ref()) {
+            self.send(
+                goblin_ipc::types::VoiceReplySendParams {
+                    note: note.to_owned(),
+                    chat: self.active.clone(),
+                    text: text.to_owned(),
+                    expected_pairing: key.clone(),
+                },
+                pending,
+            )
+        } else {
+            self.send(
+                ChatSendParams {
+                    expected_pairing,
+                    chat: self.active.clone(),
+                    text: text.to_owned(),
+                    request: request.map(str::to_owned),
+                },
+                pending,
+            )
+        };
         if !sent {
             // A socket write may have reached the daemon. Keep one visible attempt.
             self.device.last_error = "Delivery unknown".into();
@@ -850,7 +931,9 @@ impl LiveProvider {
                             self.note_cap_s = cap;
                         }
                         if let Some(cancel) = self.ptt_release.take() {
-                            let _ = self.ptt_stop(cancel);
+                            if self.ptt_stop(cancel).is_err() {
+                                self.note_failed = true;
+                            }
                         }
                     }
                     Err(_) => {
@@ -884,6 +967,16 @@ impl LiveProvider {
                         err_text.clone()
                     });
                 }
+            }
+            Pending::Attachment(note) => {
+                self.attachment = Some(
+                    serde_json::from_value::<goblin_ipc::types::VoicePttStopResult>(value)
+                        .ok()
+                        .filter(|r| ok && r.turn.is_none() && r.text.is_none())
+                        .and_then(|r| r.staged)
+                        .filter(|id| !id.is_empty() && *id == note)
+                        .ok_or(()),
+                );
             }
             Pending::PttStop => {
                 if !ok {
@@ -1992,26 +2085,28 @@ impl DataProvider for LiveProvider {
         self.self_sent_result.take()
     }
 
+    fn start_attachment(&mut self) -> Result<(), String> {
+        self.start_take(None, true)
+    }
+
+    fn discard_attachment(&mut self, note: String) {
+        self.send(
+            goblin_ipc::types::VoicePttStopParams { note, cancel: true },
+            Pending::Ack,
+        );
+    }
+
+    fn send_attachment(&mut self, note: &str, text: &str) -> Result<(), String> {
+        let key = self.muse_recipient()?;
+        self.send_chat(text, None, Some(key), Some(note))
+    }
+
+    fn take_attachment(&mut self) -> Option<Result<String, ()>> {
+        self.attachment.take()
+    }
+
     fn ptt_start(&mut self, request: Option<&str>) -> Result<(), String> {
-        self.online()?;
-        if self.ptt_note.is_some() || self.ptt_starting {
-            return Ok(());
-        }
-        self.ended_note = None;
-        self.discarded_note = None;
-        self.note_failed = false;
-        self.ptt_starting = true;
-        self.ptt_release = None;
-        let params = goblin_ipc::types::VoicePttStartParams {
-            chat: self.active.clone(),
-            mode: goblin_ipc::types::PttMode::Note,
-            request: request.map(str::to_owned),
-        };
-        let sent = self.request(params, Pending::PttStart);
-        if sent.is_err() {
-            self.ptt_starting = false;
-        }
-        sent
+        self.start_take(request, false)
     }
 
     fn ptt_stop(&mut self, cancel: bool) -> Result<(), String> {
@@ -2024,8 +2119,19 @@ impl DataProvider for LiveProvider {
             return Ok(());
         };
         self.discarded_note = cancel.then(|| note.clone());
-        let params = goblin_ipc::types::VoicePttStopParams { note, cancel };
-        self.request(params, Pending::PttStop)
+        let params = goblin_ipc::types::VoicePttStopParams {
+            note: note.clone(),
+            cancel,
+        };
+        let attach = std::mem::take(&mut self.attaching);
+        self.request(
+            params,
+            if attach && !cancel {
+                Pending::Attachment(note)
+            } else {
+                Pending::PttStop
+            },
+        )
     }
 
     fn mark_notices_seen(&mut self) {
@@ -2037,14 +2143,14 @@ impl DataProvider for LiveProvider {
     }
 
     fn send_user(&mut self, text: &str, request: Option<&str>) -> Result<(), String> {
-        self.send_chat(text, request, None)
+        self.send_chat(text, request, None, None)
     }
 
     fn send_update(&mut self, text: &str, key: &str, epoch: u64) -> Result<(), String> {
         if self.update_target() != Some((key, epoch)) || self.active != MAIN_CHAT {
             return Err("Profile changed".into());
         }
-        self.send_chat(text, None, Some(key.into()))
+        self.send_chat(text, None, Some(key.into()), None)
     }
 
     fn pump(&mut self, now_ms: u64) -> bool {

@@ -120,8 +120,10 @@ The UI offers "Send again" explicitly.
 
 | Method | Params | Result |
 |---|---|---|
-| `voice.ptt_start` | `{chat, mode: "note"\|"dictate", request?}` | `{note: NoteId, max_seconds?}` — opens the mic. `max_seconds` is the longest the note may be: there the daemon ends the recording and sends the note as it is (`voice.note` `sending`, then `sent` or `failed`), without a `voice.ptt_stop`. `request` is the id of the card the client showed in the chat as the owner began, as for `chat.send`: when the note is sent, if that card is a Hermes's clarifying question and still the chat's first, the note answers it; otherwise it is a new message |
-| `voice.ptt_stop` | `{note, cancel?: false}` | note: `{turn}` · dictate: `{text}` · cancel: `{}` |
+| `voice.ptt_start` | `{chat, mode: "note"\|"dictate", request?}` | `{note: NoteId, max_seconds?}` — opens the mic. `dictate` is reserved and unavailable. With `note`, `max_seconds` is the longest the note may be: there the daemon ends the recording and sends the note as it is (`voice.note` `sending`, then `sent` or `failed`), without a `voice.ptt_stop`. `request` is the id of the card the client showed in the chat as the owner began, as for `chat.send`: when the note is sent, if that card is a Hermes's clarifying question and still the chat's first, the note answers it; otherwise it is a new message |
+| `voice.ptt_stop` | `{note, cancel?: false}` | note: `{turn}` · reply: `{staged: NoteId}` · cancel: `{}`. Cancellation also drops a staged attachment. |
+| `voice.reply_start` | `{chat, expected_pairing}` | `{note, max_seconds}` — Muse only. Release with `voice.ptt_stop` to keep one WAV in daemon memory. Reaching the limit or closing the UI discards it. No agent request. |
+| `voice.reply_send` | `{chat, expected_pairing, note, text}` | `{turn, message_id?}` — Start consumes the attachment once on the same UI connection, chat and pairing. One text item precedes the WAV in one turn. No automatic retry or transcription before sending. |
 | `voice.speak` | `{message_id}` | `{}` — stream and play the reply's TTS |
 | `voice.stop_speaking` | — | `{}` |
 | `voice.call_start` | `{chat?, video?: bool}` | `{call: id}` |

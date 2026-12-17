@@ -163,6 +163,16 @@ pub fn method_examples() -> Vec<Example> {
             json!({"note": "v-1", "cancel": true}),
             json!({"turn": "t-21"}),
         ),
+        (
+            "voice.reply_start",
+            json!({"chat":"main","expected_pairing":"muse-00000000000000000000000000000001"}),
+            json!({"note":"v-2","max_seconds":60}),
+        ),
+        (
+            "voice.reply_send",
+            json!({"note":"v-2","chat":"main","text":"“The map”","expected_pairing":"muse-00000000000000000000000000000001"}),
+            json!({"turn":"t-22"}),
+        ),
         ("voice.speak", json!({"message_id": "m-41"}), empty()),
         ("voice.stop_speaking", empty(), empty()),
         (

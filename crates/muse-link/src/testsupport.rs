@@ -75,6 +75,7 @@ struct Shared {
     node_id: Mutex<Option<String>>,
     registration: Mutex<Value>,
     requests: Mutex<Vec<(ServiceType, String)>>,
+    last_chat: Mutex<Option<Value>>,
     script: Script,
 }
 
@@ -124,6 +125,11 @@ pub struct SimVm {
 }
 
 impl SimVm {
+    /// Last synthetic chat POST, after reassembling body chunks.
+    pub fn last_chat(&self) -> Option<Value> {
+        self.shared.last_chat.lock().unwrap().clone()
+    }
+
     /// Starts the VM on a loopback port with the given script.
     pub async fn start(script: Script) -> SimVm {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -140,6 +146,7 @@ impl SimVm {
             node_id: Mutex::new(None),
             registration: Mutex::new(Value::Null),
             requests: Mutex::new(Vec::new()),
+            last_chat: Mutex::new(None),
             script,
         });
         let task = tokio::spawn(run_server(listener, shared.clone()));
@@ -425,6 +432,7 @@ async fn handle_request(shared: &Arc<Shared>, stream_id: i64, req: ApplicationRe
         return;
     }
     if req.path == "/chat/stream" {
+        *shared.last_chat.lock().unwrap() = serde_json::from_slice(&req.body).ok();
         let body = serde_json::to_vec(&shared.script.chat_ack).unwrap_or_default();
         respond(shared, stream_id, 200, body, true).await;
         // Flush any pending events onto open subscribe streams.

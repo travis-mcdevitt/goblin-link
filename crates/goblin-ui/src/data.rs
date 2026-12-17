@@ -612,6 +612,20 @@ pub trait DataProvider {
     fn take_reply_failed(&mut self) -> Option<String> {
         None
     }
+    /// Start an unsent voice attachment. Never fall back to a voice note.
+    fn start_attachment(&mut self) -> Result<(), String> {
+        Err("Voice attachment unavailable".into())
+    }
+    /// Take the local handle for a finished recording, without copying audio.
+    fn take_attachment(&mut self) -> Option<Result<String, ()>> {
+        None
+    }
+    /// Forget the unsent recording without touching the text.
+    fn discard_attachment(&mut self, _note: String) {}
+    /// Explicitly send a voice attachment together with the current draft.
+    fn send_attachment(&mut self, _note: &str, _text: &str) -> Result<(), String> {
+        Err("Voice attachment unavailable".into())
+    }
     /// Starts recording a voice note for the open chat (push-to-talk pressed). `request` is
     /// the card the owner last saw there, which the note may answer.
     fn ptt_start(&mut self, _request: Option<&str>) -> Result<(), String> {

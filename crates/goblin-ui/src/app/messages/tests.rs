@@ -121,15 +121,23 @@ fn tall_message_pages_and_reply_quotes_only_the_displayed_bubble() {
     menu(&mut app, &mut ui, Action::Reply);
     press(&mut app, &mut ui, Button::A);
     press(&mut app, &mut ui, Button::A);
-    assert!(app.keyboard_open);
+    assert!(!app.keyboard_open);
     assert!(app.composer.starts_with("“\"Two\" lines green"));
-    assert!(app.composer.ends_with("…” "));
+    assert!(app.composer.ends_with("…”\n"));
     assert!(app.composer.len() <= QUOTE_BYTES);
     assert!(quote(&"界".repeat(500)).len() <= QUOTE_BYTES);
     assert_eq!(app.data.main_chat()[0].body, long);
     assert_eq!(app.data.main_chat().len(), 3);
     frame(&mut app, &mut ui, 1400);
     press(&mut app, &mut ui, Button::A);
+    assert!(!app.keyboard_open);
+    press(&mut app, &mut ui, Button::Start);
+    assert_eq!(app.data.main_chat().len(), 3);
+    press(&mut app, &mut ui, Button::X);
+    assert!(app.keyboard_open);
+    press(&mut app, &mut ui, Button::A);
+    press(&mut app, &mut ui, Button::B);
+    assert!(!app.keyboard_open && app.messages.has_draft());
     let edited = app.composer.clone();
     press(&mut app, &mut ui, Button::Start);
     press(&mut app, &mut ui, Button::Start);
@@ -226,6 +234,31 @@ fn no_resend_or_edited_quote_crosses_chats_or_same_agent_profiles() {
             assert_eq!(app.data.main_chat().len(), count);
         }
     }
+}
+
+#[test]
+fn the_closed_composer_draws_the_quote_above_the_reply() {
+    let (mut app, mut ui) = chat(vec![Turn::agent("The city map")]);
+    focus(&mut app, &mut ui, Button::Up);
+    menu(&mut app, &mut ui, Action::Reply);
+    press(&mut app, &mut ui, Button::A);
+    frame(&mut app, &mut ui, 1000);
+    assert!(!app.keyboard_open);
+    assert_eq!(app.composer, "“The city map”\n");
+    let mut c = Canvas::new(640, 480);
+    app.render(&mut c, &mut ui, 1000);
+    let before = c.pixels().to_vec();
+    app.composer = "“”\n".into();
+    app.render(&mut c, &mut ui, 1000);
+    let top = app.messages.bottom as usize;
+    let end = top + app.theme.metrics.row as usize;
+    let changed = before
+        .iter()
+        .zip(c.pixels())
+        .enumerate()
+        .filter(|(i, (a, b))| (top..end).contains(&(i / 640)) && a != b)
+        .count();
+    assert!(changed > 50, "missing quote in the composer");
 }
 
 #[test]

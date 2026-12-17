@@ -129,6 +129,8 @@ methods! {
 
     VoicePttStart("voice.ptt_start", VoicePttStartParams => VoicePttStartResult),
     VoicePttStop("voice.ptt_stop", VoicePttStopParams => VoicePttStopResult),
+    VoiceReplyStart("voice.reply_start", VoiceReplyStartParams => VoicePttStartResult),
+    VoiceReplySend("voice.reply_send", VoiceReplySendParams => ChatSendResult),
     VoiceSpeak("voice.speak", VoiceSpeakParams => Empty),
     VoiceStopSpeaking("voice.stop_speaking", VoiceStopSpeakingParams => Empty),
     VoiceCallStart("voice.call_start", VoiceCallStartParams => VoiceCallStartResult),
