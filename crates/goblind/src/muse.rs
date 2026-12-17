@@ -235,10 +235,10 @@ impl Link {
                     .await
             }
             // Speech-to-text by default: Muse transcribes the note and replies as usual.
-            Payload::Voice { wav, .. } => {
+            Payload::Voice { wav, caption, .. } => {
                 let modality = voice_reply.then_some("voice");
                 self.session
-                    .send_voice(wav, session_id.as_deref(), "", modality, None)
+                    .send_voice(wav, session_id.as_deref(), caption, modality, None)
                     .await
             }
         };

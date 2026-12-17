@@ -62,7 +62,7 @@ impl Painter<'_> {
     /// A note has a longest length (`cap_ms`). The level meter is also its clock: bars are
     /// spent from the left as the note goes on and the live level moves in what is left, so
     /// the room to speak is seen running out. In the last ten seconds the timer counts
-    /// down what remains. `button` is the one being held, which sends when let go.
+    /// down what remains. `button` is the one being held, which sends or attaches when let go.
     pub fn recorder_bar(
         &mut self,
         rect: Rect,
@@ -70,6 +70,7 @@ impl Painter<'_> {
         cap_ms: u64,
         level: f32,
         button: crate::input::Button,
+        attach: bool,
     ) {
         let cap_ms = cap_ms.max(1);
         let elapsed_ms = elapsed_ms.min(cap_ms);
@@ -116,8 +117,12 @@ impl Painter<'_> {
             },
         );
         x += tw + pad;
-        // Right: release the held button to send.
-        let label = "Release to send";
+        // Right: show what releasing the button does.
+        let label = if attach {
+            "Release to add"
+        } else {
+            "Release to send"
+        };
         let lw = self.measure(label, TextRole::Caption);
         let fw = self.keycap_width(button, kh);
         let right = rect.right() - pad * 0.9;

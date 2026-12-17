@@ -367,3 +367,42 @@ fn hermes_pairing_round_trips_privately_and_rejects_damage() {
     // Unpairing a profile that kept no list is no error.
     profile.delete_hermes_pairing().unwrap();
 }
+
+#[test]
+fn update_reference_follows_rename_and_refresh_but_not_replacement() {
+    let (_tmp, store) = store();
+    let p = store.create("one").unwrap();
+    let profile = p.profile_ref().unwrap();
+    assert!(p.pairing_ref().is_none());
+    let pairing = Pairing::new(Secret::new("aa"), Secret::new("rr"), 1);
+    p.save_new_pairing(&pairing).unwrap();
+    let key = p.pairing_ref().unwrap();
+    p.rotate_tokens(Secret::new("bb"), Secret::new("ss"), 2)
+        .unwrap();
+    store.rename("one", "renamed").unwrap();
+    let p = store.profile("renamed").unwrap();
+    assert_eq!(p.pairing_ref().unwrap(), key);
+    p.save_new_pairing(&pairing).unwrap();
+    let second = p.pairing_ref().unwrap();
+    assert_ne!(second, key);
+    p.delete_pairing().unwrap();
+    assert!(p.pairing_ref().is_none());
+    p.save_pairing(&pairing).unwrap();
+    assert_ne!(p.pairing_ref().unwrap(), second);
+    assert_eq!(p.profile_ref().unwrap(), profile);
+}
+
+#[test]
+fn a_stale_reference_cannot_be_inherited_if_invalidation_fails() {
+    let (_tmp, store) = store();
+    let p = store.create("one").unwrap();
+    let pair = Pairing::new(Secret::new("aa"), Secret::new("rr"), 1);
+    p.save_new_pairing(&pair).unwrap();
+    fs::create_dir(p.dir().join("update-id")).unwrap();
+    assert!(p.pairing_ref().is_none());
+    let other = Pairing::new(Secret::new("bb"), Secret::new("ss"), 2);
+    assert!(p.save_new_pairing(&other).is_err());
+    assert_eq!(p.pairing().unwrap(), Some(pair));
+    p.delete_pairing().unwrap();
+    assert!(p.pairing().unwrap().is_none());
+}

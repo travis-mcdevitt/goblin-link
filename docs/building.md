@@ -38,8 +38,8 @@ mkdir -p sysroot/tg5040/lib
 adb pull /usr/trimui/lib/libSDL2-2.0.so.0 sysroot/tg5040/lib/
 ln -sf libSDL2-2.0.so.0 sysroot/tg5040/lib/libSDL2.so
 
-tools/build-device.sh                                           # goblin-ui
-cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28 -p goblind -p goblinctl
+tools/build-device.sh --live-video                              # goblin-ui
+cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28 -p goblind -p goblinctl --features goblind/live-video
 tools/package-pak.sh                                            # target/pak/Goblin Link.pak
 tools/package-pak.sh --install <adb serial>                     # or copy the folder yourself
 ```
@@ -81,10 +81,15 @@ the store do not change.
    workflow on the PR's head commit with `stable`. It refuses unless `pak.json` names
    `v<Cargo.toml version>`, the version is plain `vX.Y.Z`, above the one `main` names, and
    its tag does not exist yet. The release is tagged at that commit and marked latest.
-3. Merge the PR once the release exists.
+3. Verify the tag points at the reviewed SHA. Download the public ZIP and its
+   checksum, verify the checksum, and compare the packaged manifest and notes
+   with the reviewed commit and release page. Only then merge that exact PR
+   head. This keeps the store on the previous version until its replacement
+   is downloadable.
 
-The dev job enables experimental video in both binaries. Calls remain audio-only until
-the owner enables **Live video**. Stable and ordinary CI builds keep the default features.
+Both channels check the packaged UI decoder and daemon transport. Calls
+remain audio-only until the owner enables **Live video** for the profile.
+An update preserves that choice. CI also tests the default audio-only build.
 Only a stable release changes the store version on `main`. The
 [store comparator](https://github.com/LoveRetro/nextui-pak-store/blob/0c08c47d3a1cd0124675b570f6e8af20b772aa29/state/helpers.go#L345-L369)
 ranks a prerelease below the same stable version. It may offer that stable build over a
@@ -93,14 +98,31 @@ manual dev install. Our update screen follows Goblin Link's release order instea
 ## Update notes
 
 Edit `RELEASE-NOTES.txt` for a dev build. Use plain paragraphs up to 2048 bytes.
+Use the plain headings `Device`, `Muse` and `Hermes` on their own lines.
+Separate sections with a blank line. Each profile sees the Device section. Each provider's
+section appears only for its paired profiles. Start each section with a short
+sentence on its own line. The optional draft quotes the first line of Device
+and the matching provider, skipping links and lines over 96 bytes.
 The dev stamp puts them under the generated tag in the build's copy of `pak.json`.
 Stable builds use the matching changelog entry already there. The UI embeds that entry.
 The Pak includes it as `WHATS-NEW.txt` with the tag. The publish job checks its digest
 against the planned text and uses the file as the GitHub release notes.
 
+For an unpublished test build only, export `GOBLIN_TEST_NOTES_COMMIT=$(git rev-parse HEAD)`
+and build a clean archive of that commit after stamping the dev version there.
+The draft links to that commit’s `RELEASE-NOTES.txt` in this repository. The link
+works once the commit is pushed. Leave the variable unset for releases.
+
 The launcher selects the existing data directory, including the older `musegadget`
 location. It keeps one tag in `last-update` outside the Pak. A fresh install records
-its version silently. Done or Ask Muse records the highest version seen. Rolling back
+its version silently. After an upgrade, `update-offers` records which profiles
+have read the notes and which pairings have received the option to draft a
+message. Profiles added later qualify too. The random `profile-update-id`
+follows a rename. The separate `update-id` survives token refreshes and
+changes on re-pairing. Reading offline or unpaired leaves the paired offer
+available. Unknown agents get general notes only. The editable message
+links to the exact GitHub release. Only Start sends it to the verified pairing.
+Dismissing or drafting records the highest version seen. Rolling back
 doesn't lower it. Versions through v0.1.1 left no marker. For those, only a pre-existing
 native UI log suggests a previous launch. We check its presence before opening it, never
 its contents. Removing the log can hide an upgrade. Retained data can make a reinstall

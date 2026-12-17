@@ -65,7 +65,7 @@ battery?: {percent, charging}, uptime_s, version}`.
 
 | Method | Params | Result |
 |---|---|---|
-| `profile.list` | — | `{active, profiles: [{name, paired, has_sdk_token, agent?: "muse"\|"hermes"}]}`; `agent` is absent while a profile is unpaired |
+| `profile.list` | — | `{active, profiles: [{name, paired, has_sdk_token, profile_ref?, pairing_ref?, agent?: "muse"\|"hermes"}]}`; `agent` is absent while a profile is unpaired. The opaque local `profile_ref` follows renames even while unpaired. A valid pairing may include an opaque local `pairing_ref` for update offers. This follows a profile rename and changes on re-pairing |
 | `profile.create` | `{name}` | `{}` |
 | `profile.rename` / `profile.delete` | `{name, new_name?}` | `{}` |
 | `profile.switch` | `{name}` | `{}` — daemon reconnects under the new profile; emits `daemon.profile_changed`. Current profile is a no-op. `Busy` during a switch, pairing, or call |
@@ -87,7 +87,7 @@ The page the handheld serves while pairing (for a Muse token, or a Hermes link) 
 | `chat.forget` | `{chat}` | `{}` — removes it from the local list only |
 | `chat.rename` | `{chat, title}` | `{}` — the title on this device (1 to 60 characters); Muse is not told |
 | `chat.history` | `{chat, before?: cursor, limit?: 50}` | `{messages: [Message], next?: cursor, complete}` |
-| `chat.send` | `{chat, text, request?}` | `{turn: TurnId, message_id?}`. `request` is the id of the card the client showed in the chat as the owner wrote (its first in `requests.list`). When that card is a Hermes's clarifying question and is still the chat's first, the text is that question's answer, not a new turn: it is kept as the owner's message, the card goes, and the turn is `done` at once. Otherwise (no `request`, another card shown, an approval above all, or the card has gone or moved) the text is a new message |
+| `chat.send` | `{chat, text, request?, expected_pairing?}` | `{turn: TurnId, message_id?}`. Update drafts specify the exact `expected_pairing` from `profile.list`. These require the main chat, no request and a matching active pairing. Never retry a rejected draft without the guard. `request` is the id of the card the client showed in the chat as the owner wrote (its first in `requests.list`). When that card is a Hermes's clarifying question and is still the chat's first, the text is that question's answer, not a new turn: it is kept as the owner's message, the card goes, and the turn is `done` at once. Otherwise (no `request`, another card shown, an approval above all, or the card has gone or moved) the text is a new message |
 | `chat.stop` | `{chat}` | `{}` — stops the reply under way in the chat: its turn ends as `stopped` at once, and nothing that arrives for that turn afterwards is kept (a reply that had arrived but was not yet read is dropped with it). With a Hermes Agent only. `unavailable` while linked with a Muse, which offers the handheld no way to stop a reply; `not_found` when no reply is under way that can be stopped. An answer of `{}` means the turn was told to stop; the `chat.turn` event says how it ended |
 | `chat.mark_seen` | `{chat, message_id}` | `{}` |
 | `chat.suggest` | `{replies: [string], chat?}` | `{chat}` — choices Muse offers the owner for what to say back, shown as pills that send the owner's message (together ≤ 60 characters since they share one row of pills, ≤ 6 choices, one line, no duplicates; `[]` clears). Without `chat`: the chat of the latest turn. Cleared when the owner sends the next message. The agent's own way to it is the built-in `handheld.suggest`, which needs no switch |
@@ -120,8 +120,10 @@ The UI offers "Send again" explicitly.
 
 | Method | Params | Result |
 |---|---|---|
-| `voice.ptt_start` | `{chat, mode: "note"\|"dictate", request?}` | `{note: NoteId, max_seconds?}` — opens the mic. `max_seconds` is the longest the note may be: there the daemon ends the recording and sends the note as it is (`voice.note` `sending`, then `sent` or `failed`), without a `voice.ptt_stop`. `request` is the id of the card the client showed in the chat as the owner began, as for `chat.send`: when the note is sent, if that card is a Hermes's clarifying question and still the chat's first, the note answers it; otherwise it is a new message |
-| `voice.ptt_stop` | `{note, cancel?: false}` | note: `{turn}` · dictate: `{text}` · cancel: `{}` |
+| `voice.ptt_start` | `{chat, mode: "note"\|"dictate", request?}` | `{note: NoteId, max_seconds?}` — opens the mic. `dictate` is reserved and unavailable. With `note`, `max_seconds` is the longest the note may be: there the daemon ends the recording and sends the note as it is (`voice.note` `sending`, then `sent` or `failed`), without a `voice.ptt_stop`. `request` is the id of the card the client showed in the chat as the owner began, as for `chat.send`: when the note is sent, if that card is a Hermes's clarifying question and still the chat's first, the note answers it; otherwise it is a new message |
+| `voice.ptt_stop` | `{note, cancel?: false}` | note: `{turn}` · reply: `{staged: NoteId}` · cancel: `{}`. Cancellation also drops a staged attachment. |
+| `voice.reply_start` | `{chat, expected_pairing}` | `{note, max_seconds}` — Muse only. Release with `voice.ptt_stop` to keep one WAV in daemon memory. Reaching the limit or closing the UI discards it. No agent request. |
+| `voice.reply_send` | `{chat, expected_pairing, note, text}` | `{turn, message_id?}` — Start consumes the attachment once on the same UI connection, chat and pairing. One text item precedes the WAV in one turn. No automatic retry or transcription before sending. |
 | `voice.speak` | `{message_id}` | `{}` — stream and play the reply's TTS |
 | `voice.stop_speaking` | — | `{}` |
 | `voice.call_start` | `{chat?, video?: bool}` | `{call: id}` |

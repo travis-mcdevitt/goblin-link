@@ -46,7 +46,12 @@ with tempfile.TemporaryDirectory() as tmp:
     binaries.mkdir(parents=True)
     for name in ("goblind", "goblin-ui", "goblinctl", "goblin-nextui-power"):
         (binaries / name).write_text("fixture, never executed\n")
+    metadata = root / "packaging/nextui-pak/commands.d/.DS_Store"
+    metadata.write_text("local metadata")
     subprocess.run(["sh", root / "tools/package-pak.sh", "--zip"], check=True)
+    metadata.unlink()
+    zip_path = root / "target/pak/Goblin.Link.pak.zip"
+    first_zip = zip_path.read_bytes()
     pak = root / "target/pak/Goblin Link.pak"
     for name in licenses:
         assert (pak / name).read_bytes() == (source / name).read_bytes()
@@ -77,11 +82,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert enabled and (pak / ".start-on-boot").is_file()
     subprocess.run(["sh", root / "tools/package-pak.sh", "--zip"], check=True)
     assert not (pak / ".start-on-boot").exists()
+    assert zip_path.read_bytes() == first_zip
     for line in (pak / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split("  ", 1)
         assert hashlib.sha256((pak / name).read_bytes()).hexdigest() == digest
     with zipfile.ZipFile(root / "target/pak/Goblin.Link.pak.zip") as archive:
         assert "pak.json" in archive.namelist()
+        for name in ("launch.sh", "bin/goblin-ui", "bin/goblind"):
+            assert archive.getinfo(name).external_attr >> 16 & 0o111
         assert not any(name.endswith(".start-on-boot") for name in archive.namelist())
         assert not any(name.startswith("Goblin Link.pak/") for name in archive.namelist())
         for path in pak.rglob("*"):

@@ -775,6 +775,12 @@ pub struct BuildsRemoveParams {
 /// Profile summary of `profile.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileInfo {
+    /// Opaque local reference following profile renames, even while unpaired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_ref: Option<String>,
+    /// Opaque local pairing reference, independent of the profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_ref: Option<String>,
     pub name: String,
     pub paired: bool,
     pub has_sdk_token: bool,
@@ -1011,6 +1017,9 @@ pub const MAX_SUGGESTIONS: usize = 6;
 /// Params of `chat.send`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSendParams {
+    /// Optional exact recipient for a locally composed update question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pairing: Option<String>,
     pub chat: ChatId,
     pub text: String,
     /// The request whose card the client showed in the chat as the owner wrote (an id from
@@ -1046,6 +1055,23 @@ pub struct ChatMarkSeenParams {
     pub message_id: String,
 }
 
+/// Start a reply attachment. A distinct method keeps older daemons from
+/// interpreting an unknown recording mode as an ordinary, auto-sending note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceReplyStartParams {
+    pub chat: ChatId,
+    pub expected_pairing: String,
+}
+
+/// Send a staged attachment with the edited quote as one Muse turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceReplySendParams {
+    pub note: NoteId,
+    pub chat: ChatId,
+    pub text: String,
+    pub expected_pairing: String,
+}
+
 /// Params of `voice.ptt_start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoicePttStartParams {
@@ -1074,9 +1100,12 @@ pub struct VoicePttStopParams {
     pub cancel: bool,
 }
 
-/// Result of `voice.ptt_stop`: `turn` for notes, `text` for dictation, neither when cancelled.
+/// Result of `voice.ptt_stop`: `turn` for notes, `staged` for reply attachments, neither when cancelled.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoicePttStopResult {
+    /// An attachment ready for explicit sending by this UI connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<NoteId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<TurnId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

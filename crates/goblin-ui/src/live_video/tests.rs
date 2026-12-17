@@ -398,6 +398,10 @@ async fn decoder_soak() {
 #[ignore = "requires the synthetic simulator, desktop SDL and a live-video UI build"]
 fn sdl_smoke() {
     assert!(std::process::Command::new("python3")
+        .env(
+            "EXPECTED_NOTES_COMMIT",
+            option_env!("GOBLIN_TEST_NOTES_COMMIT").unwrap_or_default()
+        )
         .args(["-B", "../../tools/sim-live-display.py"])
         .status()
         .unwrap()

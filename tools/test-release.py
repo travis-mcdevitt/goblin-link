@@ -104,6 +104,12 @@ pr_run = [run(100, event="pull_request", branch="release-0.2")]
 version, notes, _ = release.plan("stable", SHA, facts(commit=commit, runs=pr_run), False, True, REPO)
 assert version == NEXT and notes == f"Goblin Link v{NEXT}\n\nWhat changed.\n", notes
 
+# Check this checkout as the release candidate against an older main.
+# The publish job verifies the exact file in the ZIP.
+candidate = facts(main=with_version("0.0.0"), tags=["v0.0.0"], runs=pr_run)
+version, approved, _ = release.plan("stable", SHA, candidate, False, True, REPO)
+assert version == CURRENT and release.packaged_notes(source) == approved
+
 # stable refusals, one for each thing the issue names and the rest the script checks.
 refused(f"pak.json says v{NEXT}1, Cargo.toml says {NEXT}", "stable",
         facts(commit=with_version(NEXT, f"v{NEXT}1")))

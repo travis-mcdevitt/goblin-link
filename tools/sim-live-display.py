@@ -151,7 +151,7 @@ async def exercise(directory, enabled, approval=False, held=False):
                 print((await app.stderr.read()).decode())
 
 
-async def upgrade(directory, switch=None):
+async def upgrade(directory, switch=None, agent="muse"):
     """Exercise the native composer against an isolated, synthetic daemon."""
     control, keys = directory / 'active', directory / 'keys'
     marker = directory / 'last-update'
@@ -160,6 +160,8 @@ async def upgrade(directory, switch=None):
     ready = asyncio.Event()
     sent = asyncio.Queue()
     streams = asyncio.Queue()
+    key = agent + '-' + '1' * 32
+    name = 'Pip' if agent == 'muse' else 'Nori'
 
     async def ipc(reader, writer):
         try:
@@ -167,11 +169,20 @@ async def upgrade(directory, switch=None):
                 msg = json.loads(line)
                 method = msg['method']
                 reply = EXAMPLES.get(method, {}).get('result', {})
+                if method == 'profile.list':
+                    reply = dict(active='dev', profiles=[dict(name='dev', paired=True,
+                                 has_sdk_token=True, agent=agent, pairing_ref=key,
+                                 profile_ref="profile-" + "1" * 32)])
+                if method == 'daemon.status':
+                    reply = dict(reply, agent={'name': name})
                 if method == 'requests.list':
                     reply = {'items': []}
                 if method in ('chat.send', 'requests.decide') or method.startswith('voice.'):
                     await sent.put((method, msg['params']))
-                writer.write(json.dumps(dict(id=msg['id'], ok=True, result=reply)).encode() + b'\n')
+                response = dict(id=msg['id'], ok=True, result=reply)
+                if method == 'chat.send':
+                    response = dict(id=msg['id'], ok=False, error=dict(code='rejected', message='Fixture'))
+                writer.write(json.dumps(response).encode() + b'\n')
                 await writer.drain()
                 if method == 'profile.list':
                     await streams.put(writer)
@@ -220,12 +231,26 @@ async def upgrade(directory, switch=None):
                 print('start', file=fifo)
                 method, params = await asyncio.wait_for(sent.get(), 2)
                 assert method == 'chat.send' and params['chat'] == 'main'
-                changes = ' '.join(pak['changelog'][tag].split())
-                assert params['text'] == f'I updated to Goblin Link {tag}. {changes} What should I try first?'
+                sha = os.environ.get('EXPECTED_NOTES_COMMIT')
+                base = 'https://github.com/travis-mcdevitt/goblin-link'
+                url = f'{base}/blob/{sha}/RELEASE-NOTES.txt' if sha else f'{base}/releases/tag/{tag}'
+                print('Expected draft link', url, flush=True)
+                sections = {part.splitlines()[0]: part.splitlines()[1]
+                            for part in pak['changelog'][tag].split('\n\n')}
+                summary = f"{sections['Device']} {sections[agent.title()]}"
+                assert params['text'] == (
+                    f'Hi {name}, I updated Goblin Link to {tag}. {summary} '
+                    f'Please read the release notes for our setup: {url}')
+                assert params['expected_pairing'] == key
                 assert not params.get('request')
+                # A refused guarded draft must not have a plain Resend shortcut.
+                for button in ('up', 'a', 'start'):
+                    await asyncio.sleep(.45)
+                    print(button, file=fifo)
+                await asyncio.sleep(.45)
                 print('quit', file=fifo)
                 assert await asyncio.wait_for(app.wait(), 2) == 0 and sent.empty()
-                print('Update notes drafted locally. Only Start sent one message.')
+                print(agent, 'update drafted locally. Only Start sent one message.')
         finally:
             if app.returncode is None:
                 app.kill()
@@ -236,6 +261,8 @@ async def main():
     for switch in [None, 'event', 'reconnect']:
         with tempfile.TemporaryDirectory() as tmp:
             await upgrade(Path(tmp), switch)
+    with tempfile.TemporaryDirectory() as tmp:
+        await upgrade(Path(tmp), agent='hermes')
     for enabled, approval in [(False, False), (True, False), (True, True)]:
         with tempfile.TemporaryDirectory() as tmp:
             await exercise(Path(tmp), enabled, approval)

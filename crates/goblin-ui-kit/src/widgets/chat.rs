@@ -13,8 +13,8 @@ pub const DOT_STEP_MS: u64 = 320;
 /// Delivery state of a chat turn, drawn differently from "done" per the honest-states principle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnStatus {
-    /// Queued locally, not yet sent.
-    Unsent,
+    /// The acknowledgement may have been lost after delivery.
+    Unconfirmed,
     /// Sent, awaiting acknowledgement.
     Sending,
     /// Muse acknowledged and is working.
@@ -31,12 +31,12 @@ impl TurnStatus {
     /// Icon and label for a status line.
     pub fn line(self) -> Option<(Icon, &'static str)> {
         match self {
-            TurnStatus::Unsent => Some((Icon::Clock, "Unsent")),
+            TurnStatus::Unconfirmed => Some((Icon::Alert, "May not have sent")),
             TurnStatus::Sending => Some((Icon::ArrowUp, "Sending…")),
             TurnStatus::Working => Some((Icon::Sparkles, "Working…")),
             TurnStatus::Replying => Some((Icon::Sparkles, "Replying…")),
             TurnStatus::Done => None,
-            TurnStatus::Failed => Some((Icon::Alert, "Not delivered")),
+            TurnStatus::Failed => Some((Icon::Alert, "Not sent")),
         }
     }
 }

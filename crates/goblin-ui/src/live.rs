@@ -77,12 +77,16 @@ enum Pending {
     PttStart,
     /// `voice.ptt_stop`.
     PttStop,
+    Attachment(String),
     /// `chat.stop`.
     Stop,
     /// `voice.call_start`.
     CallStart(bool),
-    /// A send; carries the index of the optimistic local turn.
-    Send(String),
+    /// Identifies this attempt even if older history arrives first.
+    Send {
+        local_id: String,
+        plain: bool,
+    },
 }
 
 /// The turn the UI shows for a message.
@@ -119,13 +123,19 @@ fn turn_of(m: &Message) -> Turn {
 #[derive(Debug, Clone, Default)]
 struct Row {
     id: String,
+    local: bool,
+    plain: bool,
     choices: Vec<String>,
 }
 
 fn row_of(m: &Message) -> Row {
     Row {
         id: m.id.clone(),
+        // A stored gadget text can also be a card answer or a guarded draft.
+        // Only the local send knows it was an ordinary message.
+        plain: false,
         choices: m.choices.clone(),
+        ..Row::default()
     }
 }
 
@@ -151,6 +161,8 @@ pub struct LiveProvider {
     /// confirmed the start (then it is stopped as soon as the id arrives).
     ptt_note: Option<String>,
     ptt_starting: bool,
+    attaching: bool,
+    attachment: Option<Result<String, ()>>,
     ptt_release: Option<bool>,
     ended_note: Option<String>,
     note_failed: bool,
@@ -185,10 +197,10 @@ pub struct LiveProvider {
     profile_error: Option<String>,
     profiles: Vec<crate::data::ProfileEntry>,
     // The displayed list can outlive a connection. A suggested message
-    // needs a paired status and an explicit Muse listing from this one.
+    // needs a paired status and an explicit provider listing from this one.
     draft_epoch: u64,
     paired_status: bool,
-    listed_muse: Option<String>,
+    listed_profile: Option<String>,
     /// The longest a voice note may be, as the daemon last said.
     note_cap_s: u32,
     pairing: Option<crate::data::PairingView>,
@@ -261,6 +273,8 @@ impl LiveProvider {
             active: MAIN_CHAT.into(),
             ptt_note: None,
             ptt_starting: false,
+            attaching: false,
+            attachment: None,
             ptt_release: None,
             ended_note: None,
             note_failed: false,
@@ -282,7 +296,7 @@ impl LiveProvider {
             profiles: Vec::new(),
             draft_epoch: 0,
             paired_status: false,
-            listed_muse: None,
+            listed_profile: None,
             note_cap_s: 60,
             pairing: None,
             pairing_hermes: false,
@@ -355,6 +369,9 @@ impl LiveProvider {
                 self.switching_profile = false;
                 self.connect_error = None;
                 self.pending.clear();
+                // The service could have been re-paired while we were away.
+                // A profile name does not prove this is the previous recipient.
+                self.clear_transcript();
                 self.request_all();
             }
             Err(e) => {
@@ -375,7 +392,7 @@ impl LiveProvider {
     fn invalidate_draft_target(&mut self) {
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
         self.paired_status = false;
-        self.listed_muse = None;
+        self.listed_profile = None;
     }
 
     fn drop_client(&mut self, why: &str) {
@@ -385,6 +402,11 @@ impl LiveProvider {
             self.video = None;
         }
         self.client = None;
+        self.ptt_starting = false;
+        self.ptt_release = None;
+        self.ptt_note = None;
+        self.attaching = false;
+        self.attachment = None;
         // Whether a note on its way arrived will not be heard now: stop waiting for it.
         self.discarded_note = None;
         if self.self_sent_note.take().is_some() {
@@ -400,11 +422,10 @@ impl LiveProvider {
             self.restore_settings();
         }
         self.pending.clear();
-        // A message still on its way out will not be answered for now. If the daemon did
-        // take it, the history read after reconnecting puts the real row in its place.
+        // Without the acknowledgement we cannot tell whether the daemon took it.
         for (row, turn) in self.rows.iter().zip(self.turns.iter_mut()) {
-            if row.id.starts_with("local:") && turn.status == TurnStatus::Sending {
-                turn.status = TurnStatus::Failed;
+            if row.local && turn.status == TurnStatus::Sending {
+                turn.status = TurnStatus::Unconfirmed;
             }
         }
         self.older_loading = false;
@@ -442,6 +463,122 @@ impl LiveProvider {
         } else {
             Err("Lost the Goblin Link service".into())
         }
+    }
+
+    fn start_take(&mut self, request: Option<&str>, attach: bool) -> Result<(), String> {
+        self.online()?;
+        let recipient = if attach {
+            Some(self.muse_recipient()?)
+        } else {
+            None
+        };
+        if self.ptt_note.is_some()
+            || self.ptt_starting
+            || self
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::Attachment(_)))
+        {
+            return Err("Recording busy".into());
+        }
+        self.attaching = attach;
+        self.ended_note = None;
+        self.discarded_note = None;
+        self.note_failed = false;
+        self.ptt_starting = true;
+        self.ptt_release = None;
+        let sent = if let Some(expected_pairing) = recipient {
+            self.request(
+                goblin_ipc::types::VoiceReplyStartParams {
+                    chat: self.active.clone(),
+                    expected_pairing,
+                },
+                Pending::PttStart,
+            )
+        } else {
+            self.request(
+                goblin_ipc::types::VoicePttStartParams {
+                    chat: self.active.clone(),
+                    mode: goblin_ipc::types::PttMode::Note,
+                    request: request.map(str::to_owned),
+                },
+                Pending::PttStart,
+            )
+        };
+        if sent.is_err() {
+            self.ptt_starting = false;
+        }
+        sent
+    }
+
+    fn muse_recipient(&self) -> Result<String, String> {
+        self.update_target()
+            .map(|(key, _)| key)
+            .filter(|key| key.starts_with("muse-"))
+            .map(str::to_owned)
+            .ok_or_else(|| "No paired Muse".into())
+    }
+
+    fn send_chat(
+        &mut self,
+        text: &str,
+        request: Option<&str>,
+        expected_pairing: Option<String>,
+        attachment: Option<&str>,
+    ) -> Result<(), String> {
+        if self.client.is_none() {
+            return Err(self
+                .connect_error
+                .clone()
+                .unwrap_or_else(|| "Goblin Link service offline".into()));
+        }
+        if attachment.is_some() && expected_pairing.is_none() {
+            return Err("Missing reply recipient".into());
+        }
+        self.local_seq += 1;
+        // The pills answered Muse's last reply; the daemon clears them too.
+        self.suggestions.clear();
+        let local_id = format!("local:{}", self.local_seq);
+        self.push_row(
+            local_id.clone(),
+            Turn {
+                from_user: true,
+                body: text.to_owned(),
+                status: TurnStatus::Sending,
+                media: Vec::new(),
+                at: 0,
+                reaction: None,
+            },
+        );
+        // A refused update or card answer must never become an unguarded resend.
+        let plain = request.is_none() && expected_pairing.is_none();
+        let pending = Pending::Send { local_id, plain };
+        let sent = if let (Some(note), Some(key)) = (attachment, expected_pairing.as_ref()) {
+            self.send(
+                goblin_ipc::types::VoiceReplySendParams {
+                    note: note.to_owned(),
+                    chat: self.active.clone(),
+                    text: text.to_owned(),
+                    expected_pairing: key.clone(),
+                },
+                pending,
+            )
+        } else {
+            self.send(
+                ChatSendParams {
+                    expected_pairing,
+                    chat: self.active.clone(),
+                    text: text.to_owned(),
+                    request: request.map(str::to_owned),
+                },
+                pending,
+            )
+        };
+        if !sent {
+            // A socket write may have reached the daemon. Keep one visible attempt.
+            self.device.last_error = "Delivery unknown".into();
+        }
+        Ok(())
     }
 
     fn request_all(&mut self) {
@@ -578,15 +715,7 @@ impl LiveProvider {
                 if let Ok(h) = serde_json::from_value::<ChatHistoryResult>(value) {
                     self.older_done = h.complete;
                     self.history_loaded = true;
-                    // Keep optimistic local turns that the daemon has not echoed yet.
-                    self.retain_rows(|r| r.id.starts_with("local:"));
-                    let local = std::mem::take(&mut self.rows);
-                    let local_turns = std::mem::take(&mut self.turns);
-                    for m in h.messages {
-                        self.upsert(&m);
-                    }
-                    self.rows.extend(local);
-                    self.turns.extend(local_turns);
+                    self.replace_history(h.messages);
                 }
             }
             Pending::Older(chat) => {
@@ -601,7 +730,7 @@ impl LiveProvider {
                     let (rows, turns): (Vec<Row>, Vec<Turn>) = h
                         .messages
                         .iter()
-                        .filter(|m| self.row_index(&m.id).is_none())
+                        .filter(|m| m.chat == chat && self.row_index(&m.id).is_none())
                         .map(|m| (row_of(m), turn_of(m)))
                         .unzip();
                     self.older_done = h.complete || rows.is_empty();
@@ -629,34 +758,48 @@ impl LiveProvider {
                 }
             }
             Pending::Profiles => {
-                self.listed_muse = None;
+                self.listed_profile = None;
+                let previous = std::mem::take(&mut self.profiles);
+                let previous = previous.iter().find(|p| p.active);
+                if !ok {
+                    self.clear_transcript();
+                    return;
+                }
                 if let Ok(list) =
                     serde_json::from_value::<goblin_ipc::types::ProfileListResult>(value)
                 {
                     let mut active = list.profiles.iter().filter(|p| p.name == list.active);
                     if let Some(p) = active.next() {
-                        if ok
-                            && active.next().is_none()
-                            && p.paired
-                            && p.agent.as_deref() == Some("muse")
-                        {
-                            self.listed_muse = Some(p.name.clone());
+                        if active.next().is_none() {
+                            self.listed_profile = Some(p.name.clone());
                         }
                     }
                     self.profiles = list
                         .profiles
                         .into_iter()
                         .map(|p| crate::data::ProfileEntry {
+                            profile_ref: p.profile_ref,
+                            pairing_ref: p.pairing_ref,
                             active: p.name == list.active,
                             name: p.name,
                             paired: p.paired,
                             agent: match p.agent.as_deref() {
                                 Some("hermes") => Some(crate::data::AgentKind::Hermes),
-                                Some(_) => Some(crate::data::AgentKind::Muse),
-                                None => None,
+                                Some("muse") => Some(crate::data::AgentKind::Muse),
+                                _ => None,
                             },
                         })
                         .collect();
+                }
+                // A replacement may have the same profile name and agent kind.
+                let current = self.profiles.iter().find(|p| p.active);
+                if previous.is_some_and(|old| {
+                    current.map(|p| (p.agent, p.update_key()))
+                        != Some((old.agent, old.update_key()))
+                }) {
+                    self.draft_epoch = self.draft_epoch.wrapping_add(1);
+                    self.clear_transcript();
+                    self.request_history();
                 }
             }
             Pending::PairStart => {
@@ -788,7 +931,9 @@ impl LiveProvider {
                             self.note_cap_s = cap;
                         }
                         if let Some(cancel) = self.ptt_release.take() {
-                            let _ = self.ptt_stop(cancel);
+                            if self.ptt_stop(cancel).is_err() {
+                                self.note_failed = true;
+                            }
                         }
                     }
                     Err(_) => {
@@ -823,6 +968,16 @@ impl LiveProvider {
                     });
                 }
             }
+            Pending::Attachment(note) => {
+                self.attachment = Some(
+                    serde_json::from_value::<goblin_ipc::types::VoicePttStopResult>(value)
+                        .ok()
+                        .filter(|r| ok && r.turn.is_none() && r.text.is_none())
+                        .and_then(|r| r.staged)
+                        .filter(|id| !id.is_empty() && *id == note)
+                        .ok_or(()),
+                );
+            }
             Pending::PttStop => {
                 if !ok {
                     self.device.last_error = format!("Voice note not sent: {err_text}");
@@ -838,13 +993,31 @@ impl LiveProvider {
                     self.device.last_error = format!("Not stopped: {err_text}");
                 }
             }
-            Pending::Send(local_id) => {
-                if !ok {
-                    if let Some(i) = self.row_index(&local_id) {
-                        self.turns[i].status = TurnStatus::Failed;
+            Pending::Send { local_id, plain } => {
+                let local = self.rows.iter().position(|r| r.local && r.id == local_id);
+                if let Some(i) = local {
+                    // A missing or malformed acknowledgement does not change what was sent.
+                    self.rows[i].plain = plain;
+                    if ok {
+                        self.acknowledge(i, value);
+                    } else {
+                        // Only an explicit refusal or a missing link proves the text
+                        // was not accepted. Never replay an answer to a card.
+                        use goblin_ipc::types::ErrorCode;
+                        let refused = matches!(
+                            r.error.as_ref().map(|e| e.code),
+                            Some(ErrorCode::Rejected | ErrorCode::NotConnected)
+                        );
+                        self.turns[i].status = if refused {
+                            TurnStatus::Failed
+                        } else {
+                            TurnStatus::Unconfirmed
+                        };
                     }
+                }
+                if !ok {
                     self.device.last_error = if err_text.is_empty() {
-                        "Message not sent".into()
+                        "Delivery unknown".into()
                     } else {
                         err_text
                     };
@@ -873,25 +1046,18 @@ impl LiveProvider {
         {
             self.video = None;
         }
-        self.rows.clear();
+        self.clear_transcript();
         self.builds.clear();
         self.requests.clear();
         self.hermes_commands.clear();
         // Until the next profile's are read, none can be changed (see `App::toggle_pin`).
         self.settings.remove(crate::data::PINNED);
         self.settings_kept.remove(crate::data::PINNED);
-        self.turns.clear();
         self.sides.clear();
         self.unseen_notices = false;
         self.open_turns.clear();
-        self.suggestions.clear();
         self.activity.clear();
-        self.steps.clear();
         self.active = MAIN_CHAT.into();
-        self.history_loaded = false;
-        self.older_done = false;
-        self.older_loading = false;
-        self.older_added = 0;
         self.name.clear();
         self.avatar_dir = None;
         self.consent = Consent::for_new_profile();
@@ -905,6 +1071,9 @@ impl LiveProvider {
                 self.request_all();
             }
             self.profile = s.profile.clone();
+        }
+        if self.paired_status && !s.paired {
+            self.clear_transcript();
         }
         self.paired_status = s.paired;
         self.name = s.agent.name.clone();
@@ -1097,13 +1266,17 @@ impl LiveProvider {
             }
             Event::ProfileChanged(e) => {
                 // The daemon is about to start again as the other profile: nothing of this
-                // one stays on screen while it does. (Not so after a rename, which this
-                // provider has already taken note of: it is the same account.)
+                // one stays on screen while it does. Even with a matching name, only
+                // a fresh transcript can be used as a source for a new draft.
                 if e.profile != self.profile {
                     self.switching_profile = true;
                     self.forget_profile();
                 } else {
                     self.invalidate_draft_target();
+                    self.clear_transcript();
+                    self.send(DaemonStatusParams {}, Pending::Status);
+                    self.send(goblin_ipc::types::ProfileListParams {}, Pending::Profiles);
+                    self.request_history();
                 }
                 self.device.link = LinkState::Reconnecting;
             }
@@ -1123,6 +1296,14 @@ impl LiveProvider {
                 self.invalidate_draft_target();
                 use crate::data::PairStep;
                 use goblin_ipc::types::PairPhase;
+                if e.state == PairPhase::Done
+                    && e.profile
+                        .as_deref()
+                        .map_or(true, |p| p.is_empty() || p == self.profile)
+                {
+                    self.clear_transcript();
+                    self.request_history();
+                }
                 let step = match e.state {
                     PairPhase::NeedToken => PairStep::Token,
                     PairPhase::Connecting => PairStep::Connecting,
@@ -1161,6 +1342,7 @@ impl LiveProvider {
                     _ => {}
                 }
                 if step.ended() {
+                    self.send(DaemonStatusParams {}, Pending::Status);
                     self.send(goblin_ipc::types::ProfileListParams {}, Pending::Profiles);
                 }
             }
@@ -1169,20 +1351,100 @@ impl LiveProvider {
         self.dirty = true;
     }
 
+    // A late page or send result also belongs to the transcript we just left.
+    fn clear_transcript(&mut self) {
+        self.pending.retain(|_, p| {
+            !matches!(
+                p,
+                Pending::History(_) | Pending::Older(_) | Pending::Send { .. }
+            )
+        });
+        self.rows.clear();
+        self.turns.clear();
+        self.steps.clear();
+        self.suggestions.clear();
+        self.older_done = true;
+        self.history_loaded = false;
+        self.older_loading = false;
+        self.older_added = 0;
+        self.dirty = true;
+    }
+
+    // The ack can beat the echo. An id, unlike the text, distinguishes
+    // identical attempts even if their replies arrive out of order.
+    fn acknowledge(&mut self, i: usize, value: serde_json::Value) {
+        self.turns[i].status = TurnStatus::Unconfirmed;
+        let Ok(ack) = serde_json::from_value::<goblin_ipc::types::ChatSendResult>(value) else {
+            return;
+        };
+        let id = ack
+            .message_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or(ack.turn);
+        if id.is_empty() {
+            return;
+        }
+        if let Some(echo) = self.row_index(&id) {
+            if self.turns[echo].from_user && self.turns[echo].body == self.turns[i].body {
+                self.rows.swap(i, echo);
+                self.turns.swap(i, echo);
+                self.rows.remove(echo);
+                self.turns.remove(echo);
+            }
+        } else {
+            self.rows[i].id = id;
+            self.rows[i].local = false;
+            self.turns[i].status = TurnStatus::Done;
+        }
+    }
+
+    // Keep local attempts beside the same neighbours on a history refresh.
+    // Matching old history by text would mistake a repeated message for an ack.
+    fn replace_history(&mut self, messages: Vec<Message>) {
+        let rows = std::mem::take(&mut self.rows);
+        let turns = std::mem::take(&mut self.turns);
+        for m in messages {
+            if m.chat == self.active {
+                self.upsert(&m);
+            }
+        }
+        let mut at = rows
+            .iter()
+            .filter(|r| !r.local)
+            .find_map(|r| self.row_index(&r.id))
+            .unwrap_or(self.rows.len());
+        for (row, turn) in rows.into_iter().zip(turns) {
+            if row.local {
+                self.rows.insert(at, row);
+                self.turns.insert(at, turn);
+                at += 1;
+            } else if let Some(i) = self.row_index(&row.id) {
+                at = i + 1;
+            }
+        }
+    }
+
     /// Inserts or updates a message by id. A user message echoed by the daemon replaces the
     /// optimistic local turn with the same text.
     fn upsert(&mut self, m: &Message) {
         let turn = turn_of(m);
         if let Some(i) = self.row_index(&m.id) {
             self.turns[i] = turn;
-            self.rows[i].choices = m.choices.clone();
+            self.rows[i] = row_of(m);
             return;
         }
-        if turn.from_user {
-            if let Some(i) = (0..self.rows.len())
-                .find(|&i| self.rows[i].id.starts_with("local:") && self.turns[i].body == m.text)
-            {
-                self.rows[i].id = m.id.clone();
+        if turn.from_user
+            && m.origin == goblin_ipc::types::Origin::Gadget
+            && matches!(m.state, MessageState::Sent | MessageState::Done)
+        {
+            let mut candidates = (0..self.rows.len()).filter(|&i| {
+                self.rows[i].local
+                    && self.turns[i].status == TurnStatus::Sending
+                    && self.turns[i].body == m.text
+            });
+            // With two identical sends, wait for their individual acknowledgements.
+            if let (Some(i), None) = (candidates.next(), candidates.next()) {
+                self.rows[i] = row_of(m);
                 self.turns[i] = turn;
                 return;
             }
@@ -1202,11 +1464,12 @@ impl LiveProvider {
     }
 
     fn row_index(&self, id: &str) -> Option<usize> {
-        self.rows.iter().position(|r| r.id == id)
+        self.rows.iter().position(|r| !r.local && r.id == id)
     }
 
     fn push_row(&mut self, id: String, turn: Turn) {
         self.rows.push(Row {
+            local: id.starts_with("local:"),
             id,
             ..Row::default()
         });
@@ -1236,6 +1499,45 @@ impl DataProvider for LiveProvider {
     fn main_chat(&self) -> &[Turn] {
         &self.turns
     }
+    fn message_owner(&self) -> Option<(&str, crate::data::AgentKind, u64)> {
+        if self
+            .pending
+            .values()
+            .any(|k| matches!(k, Pending::Profiles | Pending::History(_) | Pending::Status))
+        {
+            return None;
+        }
+        self.message_draft_owner()
+    }
+    fn message_draft_owner(&self) -> Option<(&str, crate::data::AgentKind, u64)> {
+        if self.client.is_none()
+            || self.switching_profile
+            || !self.paired_status
+            || self.pending.values().any(|k| {
+                matches!(
+                    k,
+                    Pending::ProfileChange
+                        | Pending::ProfileSwitch(_)
+                        | Pending::ProfileSwitchStatus(_)
+                        | Pending::PairStart
+                )
+            })
+        {
+            return None;
+        }
+        let mut active = self.profiles.iter().filter(|p| p.active);
+        let p = active.next()?;
+        if active.next().is_some() || !p.paired || p.name != self.profile || p.name.is_empty() {
+            return None;
+        }
+        Some((&p.name, p.agent?, self.draft_epoch))
+    }
+    fn message_id(&self, index: usize) -> Option<&str> {
+        Some(&self.rows.get(index)?.id)
+    }
+    fn resendable(&self, index: usize) -> bool {
+        self.rows.get(index).is_some_and(|r| r.plain)
+    }
     fn side_chats(&self) -> &[SideChat] {
         &self.sides
     }
@@ -1257,15 +1559,7 @@ impl DataProvider for LiveProvider {
             return;
         }
         self.active = id.to_owned();
-        self.rows.clear();
-        self.turns.clear();
-        self.steps.clear();
-        self.suggestions.clear();
-        self.older_done = true;
-        self.history_loaded = false;
-        self.older_loading = false;
-        self.older_added = 0;
-        self.dirty = true;
+        self.clear_transcript();
         self.request_history();
         self.send(
             ChatMarkSeenParams {
@@ -1374,7 +1668,7 @@ impl DataProvider for LiveProvider {
         let Some(oldest) = self
             .rows
             .iter()
-            .find(|r| !r.id.starts_with("local:") && !r.id.starts_with("caption:"))
+            .find(|r| !r.local && !r.id.starts_with("caption:"))
             .map(|r| r.id.clone())
         else {
             return false;
@@ -1542,10 +1836,9 @@ impl DataProvider for LiveProvider {
         self.profiles.clone()
     }
 
-    fn muse_draft_target(&self) -> Option<(&str, u64)> {
-        let name = self.listed_muse.as_deref()?;
-        if !self.paired_status
-            || self.switching_profile
+    fn update_profile(&self) -> Option<&crate::data::ProfileEntry> {
+        let name = self.listed_profile.as_deref()?;
+        if self.switching_profile
             || name.is_empty()
             || name != self.profile
             || self.pending.values().any(|p| {
@@ -1562,7 +1855,16 @@ impl DataProvider for LiveProvider {
         {
             return None;
         }
-        Some((name, self.draft_epoch))
+        self.profiles
+            .iter()
+            .find(|p| p.active && p.name == name && p.paired == self.paired_status)
+    }
+
+    fn update_target(&self) -> Option<(&str, u64)> {
+        if !self.paired_status || self.device.link != LinkState::Connected {
+            return None;
+        }
+        Some((self.update_profile()?.update_key()?, self.draft_epoch))
     }
 
     fn take_profile_error(&mut self) -> Option<String> {
@@ -1600,6 +1902,8 @@ impl DataProvider for LiveProvider {
         )?;
         // Shown at once; the daemon's list replaces it.
         self.profiles.push(crate::data::ProfileEntry {
+            profile_ref: None,
+            pairing_ref: None,
             name: name.clone(),
             active: false,
             paired: false,
@@ -1788,26 +2092,28 @@ impl DataProvider for LiveProvider {
         self.self_sent_result.take()
     }
 
+    fn start_attachment(&mut self) -> Result<(), String> {
+        self.start_take(None, true)
+    }
+
+    fn discard_attachment(&mut self, note: String) {
+        self.send(
+            goblin_ipc::types::VoicePttStopParams { note, cancel: true },
+            Pending::Ack,
+        );
+    }
+
+    fn send_attachment(&mut self, note: &str, text: &str) -> Result<(), String> {
+        let key = self.muse_recipient()?;
+        self.send_chat(text, None, Some(key), Some(note))
+    }
+
+    fn take_attachment(&mut self) -> Option<Result<String, ()>> {
+        self.attachment.take()
+    }
+
     fn ptt_start(&mut self, request: Option<&str>) -> Result<(), String> {
-        self.online()?;
-        if self.ptt_note.is_some() || self.ptt_starting {
-            return Ok(());
-        }
-        self.ended_note = None;
-        self.discarded_note = None;
-        self.note_failed = false;
-        self.ptt_starting = true;
-        self.ptt_release = None;
-        let params = goblin_ipc::types::VoicePttStartParams {
-            chat: self.active.clone(),
-            mode: goblin_ipc::types::PttMode::Note,
-            request: request.map(str::to_owned),
-        };
-        let sent = self.request(params, Pending::PttStart);
-        if sent.is_err() {
-            self.ptt_starting = false;
-        }
-        sent
+        self.start_take(request, false)
     }
 
     fn ptt_stop(&mut self, cancel: bool) -> Result<(), String> {
@@ -1820,8 +2126,19 @@ impl DataProvider for LiveProvider {
             return Ok(());
         };
         self.discarded_note = cancel.then(|| note.clone());
-        let params = goblin_ipc::types::VoicePttStopParams { note, cancel };
-        self.request(params, Pending::PttStop)
+        let params = goblin_ipc::types::VoicePttStopParams {
+            note: note.clone(),
+            cancel,
+        };
+        let attach = std::mem::take(&mut self.attaching);
+        self.request(
+            params,
+            if attach && !cancel {
+                Pending::Attachment(note)
+            } else {
+                Pending::PttStop
+            },
+        )
     }
 
     fn mark_notices_seen(&mut self) {
@@ -1833,42 +2150,14 @@ impl DataProvider for LiveProvider {
     }
 
     fn send_user(&mut self, text: &str, request: Option<&str>) -> Result<(), String> {
-        if self.client.is_none() {
-            return Err(self
-                .connect_error
-                .clone()
-                .unwrap_or_else(|| "Goblin Link service offline".into()));
+        self.send_chat(text, request, None, None)
+    }
+
+    fn send_update(&mut self, text: &str, key: &str, epoch: u64) -> Result<(), String> {
+        if self.update_target() != Some((key, epoch)) || self.active != MAIN_CHAT {
+            return Err("Profile changed".into());
         }
-        self.local_seq += 1;
-        // The pills answered Muse's last reply; the daemon clears them too.
-        self.suggestions.clear();
-        let local_id = format!("local:{}", self.local_seq);
-        self.push_row(
-            local_id.clone(),
-            Turn {
-                from_user: true,
-                body: text.to_owned(),
-                status: TurnStatus::Sending,
-                media: Vec::new(),
-                at: 0,
-                reaction: None,
-            },
-        );
-        let sent = self.send(
-            ChatSendParams {
-                chat: self.active.clone(),
-                text: text.to_owned(),
-                request: request.map(str::to_owned),
-            },
-            Pending::Send(local_id.clone()),
-        );
-        if !sent {
-            if let Some(i) = self.row_index(&local_id) {
-                self.turns[i].status = TurnStatus::Failed;
-            }
-            return Err("Lost the Goblin Link service".into());
-        }
-        Ok(())
+        self.send_chat(text, None, Some(key.into()), None)
     }
 
     fn pump(&mut self, now_ms: u64) -> bool {
@@ -1933,8 +2222,8 @@ fn map_state(s: MessageState) -> TurnStatus {
         MessageState::Sending => TurnStatus::Sending,
         MessageState::Sent | MessageState::Done => TurnStatus::Done,
         MessageState::Streaming => TurnStatus::Replying,
-        MessageState::Failed => TurnStatus::Failed,
-        MessageState::Uncertain => TurnStatus::Unsent,
+        // Stored failures can include interrupted sends without a definitive refusal.
+        MessageState::Failed | MessageState::Uncertain => TurnStatus::Unconfirmed,
         _ => TurnStatus::Done,
     }
 }
@@ -2203,41 +2492,46 @@ mod tests {
             p.on_response(Response::success(
                 2,
                 serde_json::json!({
-                    "active":name, "profiles":[{"name":name,"agent":agent,
+                    "active":name, "profiles":[{"name":name,"agent":agent, "pairing_ref": format!("{agent}-{:032x}",1),
                         "paired":true, "has_sdk_token":false}]
                 }),
             ));
         };
         list(&mut p, "one", "muse");
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         status(&mut p, "one", true);
-        let (_, first) = p.muse_draft_target().unwrap();
+        let (_, first) = p.update_target().unwrap();
+        p.device.link = LinkState::Reconnecting;
+        assert!(p.update_profile().is_some() && p.update_target().is_none());
+        p.device.link = LinkState::Connected;
         p.pending.insert(2, Pending::Profiles);
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         p.on_response(Response::success(2, serde_json::json!({})));
-        assert!(p.muse_draft_target().is_none());
-        for (name, agent) in [("two", "muse"), ("one", "hermes"), ("one", "unknown")] {
+        assert!(p.update_target().is_none());
+        for (name, agent) in [("two", "muse"), ("one", "unknown")] {
             list(&mut p, name, agent);
-            assert!(p.muse_draft_target().is_none());
+            assert!(p.update_target().is_none());
         }
         list(&mut p, "one", "muse");
         status(&mut p, "one", false);
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         p.drop_client("synthetic reconnect");
         status(&mut p, "one", true);
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         list(&mut p, "one", "muse");
-        assert_ne!(p.muse_draft_target().unwrap().1, first);
+        assert_ne!(p.update_target().unwrap().1, first);
         status(&mut p, "two", true);
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
         list(&mut p, "two", "muse");
-        assert_eq!(p.muse_draft_target().unwrap().0, "two");
+        assert!(p.update_target().unwrap().0.starts_with("muse-"));
+        list(&mut p, "two", "hermes");
+        assert!(p.update_target().unwrap().0.starts_with("hermes-"));
         p.on_event(Event::ProfileChanged(
             goblin_ipc::types::ProfileChangedEvent {
                 profile: "three".into(),
             },
         ));
-        assert!(p.muse_draft_target().is_none());
+        assert!(p.update_target().is_none());
     }
 
     #[test]
@@ -2480,6 +2774,207 @@ mod tests {
             health_captions(&serde_json::json!({})),
             ("—".into(), "—".into())
         );
+    }
+
+    fn failed_send(code: goblin_ipc::ErrorCode, plain: bool) -> LiveProvider {
+        let mut p = LiveProvider::new("/nonexistent");
+        p.push_row("local:1".into(), Turn::user("hello"));
+        p.pending.insert(
+            1,
+            Pending::Send {
+                local_id: "local:1".into(),
+                plain,
+            },
+        );
+        p.on_response(Response::failure(
+            1,
+            goblin_ipc::IpcError::new(code, "fixture"),
+        ));
+        p
+    }
+
+    #[test]
+    fn restored_gadget_text_cannot_prove_it_was_not_a_card_answer() {
+        for state in [MessageState::Failed, MessageState::Uncertain] {
+            let mut p = LiveProvider::new("/nonexistent");
+            let mut answer = msg("answer", Role::User, "yes", state);
+            answer.origin = goblin_ipc::types::Origin::Gadget;
+            answer.attachments = None;
+            p.upsert(&answer);
+            assert_eq!(p.turns[0].status, TurnStatus::Unconfirmed);
+            assert!(!p.resendable(0));
+            p.replace_history(vec![answer]);
+            assert_eq!(p.rows.len(), 1);
+            assert!(!p.resendable(0));
+        }
+    }
+
+    #[test]
+    fn only_plain_sends_offer_resend_and_uncertain_ones_keep_the_warning() {
+        use goblin_ipc::ErrorCode::*;
+        for code in [NotConnected, Rejected] {
+            let p = failed_send(code, true);
+            assert_eq!(p.turns[0].status, TurnStatus::Failed);
+            assert!(p.resendable(0));
+            assert!(!failed_send(code, false).resendable(0));
+        }
+        for code in [Busy, Timeout, Uncertain] {
+            let p = failed_send(code, true);
+            assert_eq!(p.turns[0].status, TurnStatus::Unconfirmed);
+            assert!(p.resendable(0));
+            assert!(!failed_send(code, false).resendable(0));
+        }
+        assert_eq!(map_state(MessageState::Failed), TurnStatus::Unconfirmed);
+        assert_eq!(map_state(MessageState::Uncertain), TurnStatus::Unconfirmed);
+    }
+
+    #[test]
+    fn incomplete_or_conflicting_acknowledgements_allow_only_warned_plain_resends() {
+        for ack in [
+            serde_json::json!({}),
+            serde_json::json!({"turn":"t", "message_id":"other"}),
+        ] {
+            let mut p = LiveProvider::new("/nonexistent");
+            p.upsert(&msg(
+                "other",
+                Role::Assistant,
+                "different",
+                MessageState::Done,
+            ));
+            p.push_row("local:1".into(), Turn::user("hello"));
+            p.pending.insert(
+                1,
+                Pending::Send {
+                    local_id: "local:1".into(),
+                    plain: true,
+                },
+            );
+            p.on_response(Response::success(1, ack));
+            assert_eq!(p.turns[1].status, TurnStatus::Unconfirmed);
+            assert!(p.resendable(1));
+            assert!(!p.resendable(0));
+            assert_eq!(p.turns[0].body, "different");
+        }
+    }
+
+    #[test]
+    fn replacement_identity_in_a_profile_refresh_clears_old_resends() {
+        let mut p = failed_send(goblin_ipc::ErrorCode::Rejected, true);
+        let epoch = p.draft_epoch;
+        for id in [1, 1, 2] {
+            p.pending.insert(2, Pending::Profiles);
+            p.on_response(Response::success(2, serde_json::json!({
+                "active":"one","profiles":[{"name":"one","agent":"hermes",
+                    "paired":true,"has_sdk_token":false,"pairing_ref":format!("hermes-{id:032x}")}]
+            })));
+            assert_eq!(p.resendable(0), id == 1);
+            assert_eq!(p.draft_epoch == epoch, id == 1);
+        }
+    }
+
+    #[test]
+    fn re_pairing_the_same_profile_cannot_adopt_an_old_attempt_or_pending_page() {
+        use goblin_ipc::types::{PairPhase, PairStateEvent};
+        for agent in ["muse", "hermes"] {
+            let mut p = failed_send(goblin_ipc::ErrorCode::Rejected, true);
+            p.profile = "one".into();
+            p.paired_status = true;
+            p.pending.insert(2, Pending::History(MAIN_CHAT.into()));
+            p.on_event(Event::PairState(PairStateEvent {
+                profile: Some("one".into()),
+                state: PairPhase::Done,
+                detail: None,
+            }));
+            p.pending.insert(3, Pending::Profiles);
+            p.on_response(Response::success(
+                3,
+                serde_json::json!({
+                    "active":"one","profiles":[{"name":"one","agent":agent,
+                        "paired":true,"has_sdk_token":false}]
+                }),
+            ));
+            p.on_response(Response::success(
+                2,
+                serde_json::json!({"complete":true,
+                    "messages":[msg("old",Role::User,"private",MessageState::Sent)]
+                }),
+            ));
+            assert!(p.turns.is_empty() && p.rows.is_empty());
+            assert!(!p.resendable(0));
+        }
+    }
+
+    #[test]
+    fn retry_echo_and_history_keep_the_failed_original_in_place() {
+        let mut p = failed_send(goblin_ipc::ErrorCode::Rejected, true);
+        p.push_row(
+            "local:2".into(),
+            Turn {
+                status: TurnStatus::Sending,
+                ..Turn::user("hello")
+            },
+        );
+        let echo = msg("sent", Role::User, "hello", MessageState::Sent);
+        p.upsert(&echo);
+        let mut other = msg("other", Role::Assistant, "another chat", MessageState::Done);
+        other.chat = "side".into();
+        p.replace_history(vec![
+            other,
+            echo,
+            msg("reply", Role::Assistant, "hi", MessageState::Done),
+        ]);
+        assert_eq!(
+            p.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["local:1", "sent", "reply"]
+        );
+        assert_eq!(p.turns[0].status, TurnStatus::Failed);
+        assert_eq!(p.turns[0].body, "hello");
+        assert!(p.resendable(0));
+        assert_eq!(p.turns[1].status, TurnStatus::Done);
+    }
+
+    #[test]
+    fn identical_sends_reconcile_by_id_in_either_event_order() {
+        for echo_first in [true, false] {
+            let mut p = LiveProvider::new("/nonexistent");
+            for id in 1..=2 {
+                let local_id = format!("local:{id}");
+                p.push_row(
+                    local_id.clone(),
+                    Turn {
+                        status: TurnStatus::Sending,
+                        ..Turn::user("same")
+                    },
+                );
+                p.pending.insert(
+                    id,
+                    Pending::Send {
+                        local_id,
+                        plain: true,
+                    },
+                );
+            }
+            let echo = msg("m2", Role::User, "same", MessageState::Sent);
+            if echo_first {
+                p.upsert(&echo);
+            }
+            p.on_response(Response::success(
+                2,
+                serde_json::json!({"turn":"t2","message_id":"m2"}),
+            ));
+            if !echo_first {
+                p.upsert(&echo);
+            }
+            p.on_response(Response::failure(
+                1,
+                goblin_ipc::IpcError::new(goblin_ipc::ErrorCode::Rejected, "fixture"),
+            ));
+            assert_eq!(p.rows.len(), 2);
+            assert!(p.resendable(0));
+            assert_eq!(p.turns[0].status, TurnStatus::Failed);
+            assert_eq!(p.rows[1].id, "m2");
+            assert_eq!(p.turns[1].status, TurnStatus::Done);
+        }
     }
 
     #[test]
@@ -2729,7 +3224,7 @@ mod tests {
     /// A message on its way out when the daemon goes is not left looking sent-in-progress:
     /// the chat would seem busy for good.
     #[test]
-    fn losing_the_daemon_fails_a_message_still_sending() {
+    fn losing_the_daemon_leaves_delivery_unknown() {
         let mut p = LiveProvider::new("/nonexistent");
         p.push_row(
             "local:1".into(),
@@ -2745,10 +3240,11 @@ mod tests {
         assert!(p.agent_busy());
         p.drop_client("gone");
         assert!(!p.agent_busy());
-        assert_eq!(p.main_chat()[0].status, TurnStatus::Failed);
-        // The daemon had taken it after all: its row replaces the failed one.
+        assert_eq!(p.main_chat()[0].status, TurnStatus::Unconfirmed);
+        // A different user turn (e.g. a voice transcript) can say the same thing.
         p.upsert(&msg("u1", Role::User, "hello", MessageState::Sent));
-        assert_eq!(p.main_chat().len(), 1);
-        assert_eq!(p.main_chat()[0].status, TurnStatus::Done);
+        assert_eq!(p.main_chat().len(), 2);
+        assert_eq!(p.main_chat()[0].status, TurnStatus::Unconfirmed);
+        assert_eq!(p.main_chat()[1].status, TurnStatus::Done);
     }
 }

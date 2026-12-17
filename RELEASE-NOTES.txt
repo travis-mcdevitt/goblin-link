@@ -1,5 +1,13 @@
-Try experimental video calls with Muse. Go to Settings → Alerts → Live video. It’s off by default. Muse’s media server sees your public IP address. You share audio only. Follow-up speech may be missed.
+Device
+Reply quotes a message. You can also resend failed texts.
+Press A for actions, X to type and Start to send. If delivery is uncertain, resending may send a duplicate.
+Paired profiles can share these notes with their agent. Only Start sends the draft.
 
-Portrait video blends into the background. Calls keep more of what you say when the mic delivers audio in bursts.
+Muse
+Your replies to Muse can include audio. Incoming video is off by default.
+In Reply, hold R1 to attach audio. Start sends it with the quote and any text you add.
+Enable video in Settings → Alerts → Live video. You send only audio. Muse’s media server can see your public IP address.
 
-Ask Muse for a guide to your handheld. With Hermes, press Y to open your commands and pin favorites.
+Hermes
+Hermes shows progress in chat and supports pinned commands and skills.
+Update the Hermes plugin. Press Y to open Pinned, R1 to switch tabs, then Y on a command or skill to pin it.

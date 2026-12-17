@@ -21,24 +21,24 @@ export PATH
 cargo install --locked --version "$CARGO_ZIGBUILD_VERSION" cargo-zigbuild
 
 cd "$HERE"
-# Use the link stub, never a handheld's libraries. Only the stamped
-# development build includes the experimental call transport.
+# Both channels ship the same opt-in Muse transport.
 export GOBLIN_SYSROOT="$TMP/no-handheld-libraries"
-if [ "${GOBLIN_CHANNEL:-stable}" = dev ]; then
-    grep -Eq '"version": "v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+"' pak.json
-    tools/build-device.sh --live-video
-    cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblinctl
-    cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblind --features live-video
-    grep -aq '/voice/calls/join' target/aarch64-unknown-linux-gnu/release/goblind
-    # The ordinary UI also knows the setting key. Check for the decoder itself.
-    grep -aFq 'yuv4mpegpipe' target/aarch64-unknown-linux-gnu/release/goblin-ui
-else
-    tools/build-device.sh
-    cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblind -p goblinctl
-    if grep -aFq '/voice/calls/join' target/aarch64-unknown-linux-gnu/release/goblind ||
-       grep -aFq 'yuv4mpegpipe' target/aarch64-unknown-linux-gnu/release/goblin-ui; then
-        echo "Unexpected live video in the ordinary build" >&2
-        exit 1
-    fi
-fi
+case "${GOBLIN_CHANNEL:-stable}" in
+    dev) grep -Eq '"version": "v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+"' pak.json ;;
+    stable) grep -Eq '"version": "v[0-9]+\.[0-9]+\.[0-9]+"' pak.json ;;
+    *) echo "Unknown package channel" >&2; exit 1 ;;
+esac
+tools/build-device.sh --live-video
+cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblinctl
+cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p goblind --features live-video
 tools/package-pak.sh --zip
+
+# Check the actual archive. The setting key alone also occurs in audio-only builds.
+python3 - <<'PYTHON'
+from zipfile import ZipFile
+
+with ZipFile("target/pak/Goblin.Link.pak.zip") as pak:
+    for binary, marker in [("goblind", b"/voice/calls/join"), ("goblin-ui", b"yuv4mpegpipe")]:
+        if marker not in pak.read("bin/" + binary):
+            raise SystemExit(f"Missing live video in {binary}")
+PYTHON

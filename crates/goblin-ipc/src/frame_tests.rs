@@ -89,6 +89,7 @@ fn encode_rejects_overlong_and_terminates_with_newline() {
 #[test]
 fn request_wire_shape() {
     let m = Method::ChatSend(ChatSendParams {
+        expected_pairing: None,
         chat: "main".into(),
         text: "hi".into(),
         request: None,

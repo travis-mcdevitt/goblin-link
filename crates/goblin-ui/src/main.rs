@@ -402,6 +402,14 @@ fn run_sdl(opts: Options) -> Result<(), String> {
             for cmd in script.poll() {
                 match cmd {
                     script_input::Scripted::Quit => return Ok(()),
+                    script_input::Scripted::R1Down => {
+                        app.handle(input.press(Button::R1, t), &mut ui)
+                    }
+                    script_input::Scripted::R1Up => {
+                        if let Some(iev) = input.release(Button::R1, t) {
+                            app.handle(iev, &mut ui);
+                        }
+                    }
                     script_input::Scripted::Tap(b) => {
                         let iev = input.press(b, t);
                         app.handle(iev, &mut ui);

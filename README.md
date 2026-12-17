@@ -13,7 +13,8 @@ talk with it, and let it act on the handheld as far as you allow.
 
 - **Chat** with your agent, in a main chat and side chats, with pictures and clips in replies.
 - **Voice notes:** hold R1 and talk.
-- **Calls** (Muse only).
+- **Voice calls** (Muse only). For incoming video, turn on **Settings → Alerts → Live video**.
+  It’s off by default. Muse’s media server can see your public IP address.
 - **Alerts:** lights and vibration when a reply arrives while the app is closed.
 - **Profiles:** several agents or accounts on one handheld, each with its own chats, files
   and permissions.
@@ -23,15 +24,15 @@ talk with it, and let it act on the handheld as far as you allow.
   your own commands. A new profile reads and writes only its own folder, and asks before
   installing.
 
-| Chat | Pair | Hermes | Access | Install |
-|---|---|---|---|---|
-| ![Chat](docs/images/store/1-chat.jpg) | ![Pair](docs/images/store/2-pair.jpg) | ![Hermes](docs/images/store/3-hermes.jpg) | ![Access](docs/images/store/4-access.jpg) | ![Install](docs/images/store/5-install.jpg) |
+| Chat | Pair | Hermes | Install |
+|---|---|---|---|
+| ![Chat](docs/images/store/1-chat.jpg) | ![Pair](docs/images/store/2-pair.jpg) | ![Hermes](docs/images/store/3-hermes.jpg) | ![Install](docs/images/store/5-install.jpg) |
 
 ## Works on
 
 | Device | State |
 |---|---|
-| TrimUI Brick, NextUI | Works; used daily by its author |
+| Original TrimUI Brick, NextUI | Tested |
 | TrimUI Brick Pro, Smart Pro, NextUI | Untried: [testers wanted](CONTRIBUTING.md#testing-on-a-device-nobody-has-tried) |
 | Other handhelds | Not yet: see [platforms/](platforms/README.md) |
 
@@ -39,20 +40,17 @@ It is early software: see [open issues](https://github.com/travis-mcdevitt/gobli
 
 ## Install
 
-**Pak Store:** look for Goblin Link under Tools (once it is listed).
-
-**By hand:** download `Goblin.Link.pak.zip` from
+Download `Goblin.Link.pak.zip` from
 [Releases](https://github.com/travis-mcdevitt/goblin-link/releases/latest), unzip it into a
-folder named `Goblin Link.pak`, and copy that to `Tools/tg5040/` on the SD card. Use that
-name, with a space: the Pak Store installs there too, so its updates replace your copy
-instead of adding a second entry.
+folder named `Goblin Link.pak`, and copy that folder to `Tools/tg5040/` on the SD card.
+Keep the space in the folder name so updates replace the same copy.
 
 To update, install over the old folder and open the app once. Profiles and pairings are
 kept, and so is **Connect when the handheld starts**, except after an update from v0.1.0:
 turn it on once more. It is off after a fresh install.
 
-On the update screen, **Ask Muse** opens a draft. Edit it and press **Start** to send,
-or press **B** on the update screen to dismiss it.
+When your paired agent is connected, What’s New offers to share the release notes.
+Press **A** to edit the draft with the link. Only **Start** sends it.
 
 ## Pair
 
@@ -72,13 +70,14 @@ Step by step, with tokens, profiles and what to do when it fails: [docs/pairing.
 | Button | In the chat |
 |---|---|
 | X | Type |
-| Hold R1 | Talk: sends a voice note when you let go |
+| Hold R1 | Send a voice note on release. In a Muse reply, attach audio for Start to send. |
 | Start | Send what you typed |
-| A | Select |
-| L2 / R2 | Scroll |
+| A | Open a message’s actions. Choose Reply, then X to type. |
+| Up / Down | Move through messages |
+| L2 / R2 | Page through chat |
 | D-pad left | Your chats |
 | B | Back to the newest message, or to the main chat |
-| Y | Hermes: its commands, and Stop while it replies |
+| Y | Hermes: open Pinned. R1 switches tabs. Y pins or unpins. Stop appears first while Hermes replies. |
 | F2 | Muse: call; on a call, R1 mutes and F2 hangs up |
 | Menu | Settings, and the two ways out: stay connected, or disconnect |
 
@@ -159,8 +158,7 @@ The app and the daemon talk over a local socket: [docs/ipc.md](docs/ipc.md).
 ## Made with AI assistants
 
 This project is built with AI coding agents (Claude, by Anthropic, and Codex, by OpenAI).
-They work from issues in this repository and a second agent reviews each change. Releases
-are tried on a real TrimUI Brick by its author.
+They work from issues in this repository and a second agent reviews each change.
 
 ## Licence and credits
 

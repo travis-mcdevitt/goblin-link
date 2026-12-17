@@ -189,6 +189,7 @@ async fn turn_under_way(h: &Harness, chat: &str, nth: usize) -> Value {
     let _: ChatSendResult = h
         .client
         .request(ChatSendParams {
+            expected_pairing: None,
             chat: chat.into(),
             text: "do it".into(),
             request: None,
@@ -301,6 +302,7 @@ async fn a_hermes_profile_links_chats_and_says_who_it_is() {
     let sent: ChatSendResult = h
         .client
         .request(ChatSendParams {
+            expected_pairing: None,
             chat: "main".into(),
             text: "hi".into(),
             request: None,
@@ -1291,6 +1293,7 @@ async fn a_reply_under_way_is_stopped_and_nothing_of_it_is_kept_after() {
     let sent: ChatSendResult = h
         .client
         .request(ChatSendParams {
+            expected_pairing: None,
             chat: "main".into(),
             text: "a long job".into(),
             request: None,
@@ -1395,6 +1398,7 @@ async fn a_reply_cut_off_mid_stream_reaches_disk_when_it_is_let_go() {
     let sent: ChatSendResult = h
         .client
         .request(ChatSendParams {
+            expected_pairing: None,
             chat: "main".into(),
             text: "go on".into(),
             request: None,
@@ -1471,6 +1475,7 @@ async fn a_turn_hermes_says_failed_ends_as_failed_and_says_why() {
     let sent: ChatSendResult = h
         .client
         .request(ChatSendParams {
+            expected_pairing: None,
             chat: "main".into(),
             text: "hi".into(),
             request: None,
@@ -1510,6 +1515,7 @@ async fn a_turn_hermes_says_was_cancelled_ends_as_stopped() {
     let sent: ChatSendResult = h
         .client
         .request(ChatSendParams {
+            expected_pairing: None,
             chat: "main".into(),
             text: "a long job".into(),
             request: None,
@@ -1539,6 +1545,7 @@ async fn what_hermes_is_doing_stays_while_another_turn_is_under_way() {
         let sent: ChatSendResult = h
             .client
             .request(ChatSendParams {
+                expected_pairing: None,
                 chat: "main".into(),
                 text: text.into(),
                 request: None,
@@ -1738,6 +1745,7 @@ fn question(id: &str, chat: &str, kind: &str, choices: &[(&str, &str)]) -> Value
 /// What the owner types in a chat, with the id of the card the app showed there.
 fn say(chat: &str, text: &str, shown: Option<&str>) -> ChatSendParams {
     ChatSendParams {
+        expected_pairing: None,
         chat: chat.into(),
         text: text.into(),
         request: shown.map(str::to_owned),
@@ -1964,6 +1972,7 @@ async fn an_answer_held_for_a_refused_message_is_not_left_waiting() {
     let sending = tokio::spawn(async move {
         let sent: Result<ChatSendResult, _> = client
             .request(ChatSendParams {
+                expected_pairing: None,
                 chat: "main".into(),
                 text: "do it".into(),
                 request: None,

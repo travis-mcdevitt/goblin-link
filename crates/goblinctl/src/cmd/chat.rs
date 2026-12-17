@@ -230,6 +230,7 @@ pub fn run(cmd: ChatCmd, sock: Option<PathBuf>, json: bool) -> Result<()> {
             }
             let sent = c.request(
                 ChatSendParams {
+                    expected_pairing: None,
                     chat: chat.clone(),
                     text,
                     request: None,
