@@ -501,7 +501,16 @@ impl DaemonState {
 
     /// Replaces a voice note's placeholder text with Muse's transcript once Muse's history has
     /// it (polled for up to ~20 s).
-    fn fill_transcript(self: &Arc<Self>, chat: String, message_id: String) {
+    /// `caption` is what the owner sent with the note (a quote and typed text): the message
+    /// keeps it and gains the transcript only when Muse's own row for that message has one.
+    /// `marker` is the exact local text the message holds until then.
+    fn fill_transcript(
+        self: &Arc<Self>,
+        chat: String,
+        message_id: String,
+        caption: Option<String>,
+        marker: String,
+    ) {
         let state = self.clone();
         tokio::spawn(async move {
             for _ in 0..10 {
@@ -515,6 +524,14 @@ impl DaemonState {
                 else {
                     continue;
                 };
+                if let Some(caption) = &caption {
+                    // A row that still says only the caption is Muse's early echo, not final.
+                    if let Some(text) = captioned_transcript(caption, &found.message.text) {
+                        state.voice_note_heard(&chat, &message_id, &marker, text);
+                        return;
+                    }
+                    continue;
+                }
                 let mut message = found.message;
                 message.origin = Origin::Gadget;
                 log::info!("voice note transcript received");
@@ -2770,8 +2787,7 @@ impl DaemonState {
 
         let text = match &payload {
             Payload::Text(t) => t.clone(),
-            Payload::Voice { caption, .. } if !caption.is_empty() => caption.clone(),
-            Payload::Voice { secs, .. } => format!("Voice note · {secs} s"),
+            Payload::Voice { secs, caption, .. } => voice_marker(caption, *secs),
         };
         // What stands in for a voice note until the agent says what it heard.
         let placeholder = matches!(&payload, Payload::Voice { caption, .. } if caption.is_empty())
@@ -2855,8 +2871,12 @@ impl DaemonState {
                     .insert(turn_id.clone(), before);
             }
             // A Hermes keeps no history to poll: what it heard comes with the turn instead.
-            if placeholder.is_some() && !user_mid.is_empty() && matches!(link, Link::Muse(_)) {
-                self.fill_transcript(chat.to_owned(), user_mid.clone());
+            if !user_mid.is_empty() && matches!(link, Link::Muse(_)) {
+                let caption = match &payload {
+                    Payload::Voice { caption, .. } if !caption.is_empty() => Some(caption.clone()),
+                    _ => None,
+                };
+                self.fill_transcript(chat.to_owned(), user_mid.clone(), caption, text.to_owned());
             }
         }
         self.record_turn(&turn_id, chat, TurnState::Acked);
@@ -3971,6 +3991,33 @@ impl DaemonState {
             }
         }
         true
+    }
+}
+
+/// The text of a quoted voice reply once Muse's row for it carries a transcript: the caption
+/// (quote and typed text) exactly once, with what was heard after it. `None` while the row
+/// only repeats the caption, so nothing is guessed.
+fn captioned_transcript(caption: &str, row: &str) -> Option<String> {
+    // Muse trims display text. Compare like for like, but keep the original draft.
+    let row = row.trim();
+    let echo = caption.trim();
+    if row.is_empty() || echo.is_empty() || row == echo {
+        return None;
+    }
+    let heard = row
+        .strip_prefix(echo)
+        .and_then(|rest| rest.strip_prefix(char::is_whitespace).map(str::trim_start))
+        .unwrap_or(row);
+    Some(format!("{caption}\n{heard}"))
+}
+
+/// What stands in for a voice note until the agent says what it heard: the owner's caption (if
+/// any) with the length of the note on a line of its own. Local only; the wire is unchanged.
+fn voice_marker(caption: &str, secs: u64) -> String {
+    if caption.is_empty() {
+        format!("Voice note \u{b7} {secs} s")
+    } else {
+        format!("{caption}\nVoice note \u{b7} {secs} s")
     }
 }
 
@@ -5961,6 +6008,96 @@ mod voice_tests {
     }
 
     #[test]
+    fn a_quoted_voice_reply_gains_its_transcript_once_and_keeps_the_quote() {
+        let quote = "> Lunch at noon?\nSounds good";
+        // Early text-only echo, absent or empty row: not final, nothing guessed.
+        assert_eq!(captioned_transcript(quote, quote), None);
+        assert_eq!(captioned_transcript(quote, "  "), None);
+        assert_eq!(captioned_transcript("  “Lunch?”  ", "“Lunch?”"), None);
+        assert_eq!(captioned_transcript(quote, &format!("{quote}\n ")), None);
+        // Row with caption and transcript: the quote and typed text appear once.
+        let full = format!("{quote}\nsee you there");
+        assert_eq!(captioned_transcript(quote, &full).as_deref(), Some(&*full));
+        // Row with the transcript only: it follows the caption.
+        assert_eq!(
+            captioned_transcript(quote, "see you there").as_deref(),
+            Some(&*full)
+        );
+        // A transcript that is a word of the quote is still a transcript; typed spaces stay.
+        let asked = "> yes or no?\n  indented  ";
+        assert_eq!(
+            captioned_transcript(asked, "yes").as_deref(),
+            Some("> yes or no?\n  indented  \nyes")
+        );
+
+        let (_tmp, state) = state();
+        let marker = voice_marker(quote, 3);
+        assert_eq!(marker, format!("{quote}\nVoice note \u{b7} 3 s"));
+        let note = Message {
+            id: "u1".into(),
+            chat: "main".into(),
+            role: Role::User,
+            text: marker.clone(),
+            rich: None,
+            choices: Vec::new(),
+            attachments: None,
+            reaction: None,
+            at: 10,
+            state: MessageState::Sent,
+            origin: Origin::Gadget,
+        };
+        // As send_turn stores it, then the delayed early echo arrives as an older page whose
+        // row carries the same id: no second copy of the caption.
+        state.keep_message(note.clone());
+        let mut echo = note.clone();
+        echo.text = quote.into();
+        echo.at = 5;
+        let added = state.with_stores(|s| s.chats.add_older("main", vec![(1, echo)], 1).unwrap());
+        assert_eq!(added, 0);
+        assert_eq!(state.message_text("u1").as_deref(), Some(&*marker));
+        // The early echo is not final: the marker stays, surviving a reload from disk.
+        assert_eq!(captioned_transcript(quote, quote), None);
+        let dir = state.profiles.profile("test").unwrap().chats_dir();
+        state.with_stores(|s| {
+            s.chats.flush().unwrap();
+            s.chats = ChatCache::open(&dir, cache_limits()).unwrap();
+        });
+        assert_eq!(state.message_text("u1").as_deref(), Some(&*marker));
+        // A missing remote id keeps the turn's id and the same marker.
+        let mut local = note.clone();
+        (local.id, local.at) = ("t-1".into(), 11);
+        state.keep_message(local);
+        assert_eq!(state.message_text("t-1").as_deref(), Some(&*marker));
+
+        // The transcript arrives: the caption once, what was heard after it.
+        state.voice_note_heard(
+            "main",
+            "u1",
+            &marker,
+            captioned_transcript(quote, &full).unwrap(),
+        );
+        assert_eq!(state.message_text("u1").as_deref(), Some(&*full));
+        // A later, different row does not rewrite or duplicate it, nor does a second page.
+        state.voice_note_heard("main", "u1", &marker, "other".into());
+        let mut again = note;
+        again.text = full.clone();
+        again.at = 5;
+        state.with_stores(|s| s.chats.add_older("main", vec![(1, again)], 1).unwrap());
+        assert_eq!(state.message_text("u1").as_deref(), Some(&*full));
+        let mut reopened = ChatCache::open(&dir, cache_limits()).unwrap();
+        assert_eq!(
+            reopened
+                .messages("main")
+                .unwrap()
+                .iter()
+                .find(|m| m.id == "u1")
+                .unwrap()
+                .text,
+            full
+        );
+    }
+
+    #[test]
     fn finished_recorder_releases_its_slot() {
         let (_tmp, state) = state();
         *state.recording.lock().unwrap() =
@@ -6074,7 +6211,11 @@ mod voice_tests {
             .unwrap();
         assert_eq!(&wav[..4], b"RIFF");
         assert_eq!(wav.len(), 64044);
-        assert_eq!(state.message_text("u1").as_deref(), Some(body));
+        // Only the local copy shows the attachment until Muse returns a transcript.
+        assert_eq!(
+            state.message_text("u1"),
+            Some(format!("{body}\nVoice note · 2 s"))
+        );
         capture();
         dispatch_from(state.clone(), stop(false), 7).await.unwrap();
         profile.save_new_pairing(&pair).unwrap();
