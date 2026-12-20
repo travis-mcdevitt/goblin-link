@@ -1,7 +1,7 @@
 //! The device-session manager: token refresh, VM lookup, connect, and
 //! reconnect with capped exponential backoff (port of `service.py`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use goblin_ipc::types::LinkState;
@@ -9,6 +9,7 @@ use goblin_store::profiles::{Pairing, Profile, Secret};
 use muse_link::{api, LinkError, LinkSession, Outcome, SessionConfig};
 
 use crate::daemon::{DaemonRunner, DaemonState};
+use crate::wake::{self, Verdict, WakeGate};
 
 /// The Muse API base and the Noise host for a saved pairing. A saved server that is not one
 /// of Muse's (`muse_link::hosts`: a pairing file from before that check, or one changed by
@@ -83,6 +84,7 @@ fn now_unix() -> u64 {
 pub async fn run_one_session(state: &Arc<DaemonState>, config: SessionConfig) -> Outcome {
     serve_session(
         state,
+        &mut false,
         config,
         #[cfg(feature = "live-video")]
         None,
@@ -90,8 +92,44 @@ pub async fn run_one_session(state: &Arc<DaemonState>, config: SessionConfig) ->
     .await
 }
 
+/// How a session that could not be set up ends.
+fn connect_failed(state: &Arc<DaemonState>, error: LinkError) -> Outcome {
+    match error {
+        LinkError::UpgradeRejected(401) => {
+            state.set_link_state(LinkState::AuthFailed, Some("VM rejected the token".into()));
+            Outcome::AuthRejected
+        }
+        LinkError::UpgradeRejected(status) if status >= 500 => {
+            // The gateway answered but the VM behind it did not (asleep, restarting): that
+            // is Muse's side being away, not this device being refused.
+            state.set_link_state(
+                LinkState::Reconnecting,
+                Some(format!("Muse is not answering (HTTP {status})")),
+            );
+            state
+                .unanswered
+                .store(true, std::sync::atomic::Ordering::Release);
+            Outcome::Closed
+        }
+        LinkError::UpgradeRejected(status) => {
+            state.set_link_state(
+                LinkState::AuthFailed,
+                Some(format!("VM refused: HTTP {status}")),
+            );
+            Outcome::Forbidden
+        }
+        e => {
+            state.set_link_state(LinkState::Reconnecting, Some(e.to_string()));
+            Outcome::Closed
+        }
+    }
+}
+
+/// `wake_vm` is set when the session could not be set up because the gateway could not reach
+/// the VM (see [`wake::wake_wanted`]); it is left alone otherwise.
 async fn serve_session(
     state: &Arc<DaemonState>,
+    wake_vm: &mut bool,
     mut config: SessionConfig,
     #[cfg(feature = "live-video")] binding: Option<crate::call::rtc::Binding>,
 ) -> Outcome {
@@ -113,32 +151,10 @@ async fn serve_session(
     let runner = Arc::new(DaemonRunner::new(state.clone()));
     let session = match LinkSession::connect(config, runner).await {
         Ok(s) => s,
-        Err(LinkError::UpgradeRejected(401)) => {
-            state.set_link_state(LinkState::AuthFailed, Some("VM rejected the token".into()));
-            return Outcome::AuthRejected;
-        }
-        Err(LinkError::UpgradeRejected(status)) if status >= 500 => {
-            // The gateway answered but the VM behind it did not (asleep, restarting): that
-            // is Muse's side being away, not this device being refused.
-            state.set_link_state(
-                LinkState::Reconnecting,
-                Some(format!("Muse is not answering (HTTP {status})")),
-            );
-            state
-                .unanswered
-                .store(true, std::sync::atomic::Ordering::Release);
-            return Outcome::Closed;
-        }
-        Err(LinkError::UpgradeRejected(status)) => {
-            state.set_link_state(
-                LinkState::AuthFailed,
-                Some(format!("VM refused: HTTP {status}")),
-            );
-            return Outcome::Forbidden;
-        }
         Err(e) => {
-            state.set_link_state(LinkState::Reconnecting, Some(e.to_string()));
-            return Outcome::Closed;
+            // Only a gateway that cannot reach the VM is worth a wake.
+            *wake_vm = wake::wake_wanted(&e);
+            return connect_failed(state, e);
         }
     };
 
@@ -194,6 +210,22 @@ async fn serve_session(
     outcome
 }
 
+/// Fixed text for a failed VM lookup. The error itself stays in the log: it can carry
+/// API detail that must not reach the screen. The DNS wording is what the app looks for.
+fn lookup_failure_text(e: &muse_link::error::ApiError) -> &'static str {
+    let dns = matches!(e, muse_link::error::ApiError::Transport(m) if {
+        let m = m.to_ascii_lowercase();
+        m.contains("failed to lookup address information")
+            || m.contains("name or service not known")
+            || m.contains("temporary failure in name resolution")
+    });
+    if dns {
+        "Name lookup failed: temporary failure in name resolution"
+    } else {
+        "Could not reach Muse"
+    }
+}
+
 /// The production reconnect loop. Fetches VMs with the device token and keeps a
 /// session to the default VM, rotating tokens and backing off on failure.
 ///
@@ -203,6 +235,7 @@ pub async fn run(state: Arc<DaemonState>) {
     let mut backoff = Backoff::default();
     let mut token_rejected = false;
     let mut unsaved: Option<Unsaved> = None;
+    let wakes = Arc::new(Mutex::new(WakeGate::new(api::wake_jitter)));
     loop {
         if is_shutdown(&state) {
             return;
@@ -230,6 +263,8 @@ pub async fn run(state: Arc<DaemonState>) {
             }
         }
         let Some(pairing) = current_pairing(&profile, &mut unsaved) else {
+            // Nothing paired: the holds of whoever was paired go with it.
+            lock(&wakes).reset();
             state.set_link_state(LinkState::Unpaired, None);
             sleep_or_stop(&state, UNPAIRED_POLL_S).await;
             continue;
@@ -269,6 +304,10 @@ pub async fn run(state: Arc<DaemonState>) {
             Err(e) => {
                 let d = backoff.next_delay();
                 log::info!("VM lookup failed ({e}); retrying in {d:.0}s");
+                state.set_link_state(
+                    LinkState::Reconnecting,
+                    Some(lookup_failure_text(&e).into()),
+                );
                 sleep_or_stop(&state, d).await;
                 continue;
             }
@@ -293,8 +332,10 @@ pub async fn run(state: Arc<DaemonState>) {
             state.device(),
         );
         let started = Instant::now();
+        let mut wake_vm = false;
         let outcome = serve_session(
             &state,
+            &mut wake_vm,
             config,
             #[cfg(feature = "live-video")]
             binding,
@@ -307,10 +348,17 @@ pub async fn run(state: Arc<DaemonState>) {
             Outcome::Unpaired => {
                 let _ = profile.delete_pairing();
                 state.pairing_changed();
+                lock(&wakes).reset();
                 state.set_link_state(LinkState::Unpaired, None);
                 continue;
             }
             _ => {}
+        }
+        if wake_vm {
+            // Without waiting for the answer: the reconnect's backoff runs meanwhile.
+            if let Some(vm_id) = api::wake_vm_id(vm) {
+                start_wake(&state, &wakes, &profile, &pairing, &api_root, vm_id);
+            }
         }
         let healthy = lasted >= HEALTHY_SESSION_S;
         if healthy {
@@ -336,6 +384,90 @@ pub async fn run(state: Arc<DaemonState>) {
         };
         log::info!("reconnecting in {delay:.0}s");
         sleep_or_stop(&state, delay).await;
+    }
+}
+
+fn lock(wakes: &Mutex<WakeGate>) -> MutexGuard<'_, WakeGate> {
+    wakes.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Clears the gate's in-flight mark however the wake task ends, even when it is dropped
+/// before it runs.
+struct WakeEnd(Arc<Mutex<WakeGate>>);
+
+impl Drop for WakeEnd {
+    fn drop(&mut self) {
+        lock(&self.0).finish();
+    }
+}
+
+/// Asks the Muse API to wake `vm_id`, the VM the gateway could not reach, if the throttle
+/// allows. The request runs on its own task so the reconnect is not held up by it.
+fn start_wake(
+    state: &Arc<DaemonState>,
+    wakes: &Arc<Mutex<WakeGate>>,
+    profile: &Profile,
+    pairing: &Pairing,
+    api_root: &str,
+    vm_id: String,
+) {
+    let owner = wake::pairing_owner(profile.name(), pairing, api_root);
+    if !lock(wakes).begin(&owner, &vm_id, Instant::now()) {
+        return;
+    }
+    let end = WakeEnd(wakes.clone());
+    let state = state.clone();
+    let profile = profile.clone();
+    // The token the lookup has just been given: the current one, rotated or not.
+    let access = pairing.access_token.expose().to_owned();
+    let snapshot = (pairing.access_token.clone(), pairing.refresh_token.clone());
+    let api_root = api_root.to_owned();
+    tokio::spawn(async move {
+        let end = end;
+        // The last checks before sending: never for a pairing that is not, as stored, the
+        // one these tokens came from, nor once the daemon is stopping.
+        if !stored_tokens_match(&profile, &snapshot.0, &snapshot.1) || is_shutdown(&state) {
+            return;
+        }
+        let answer = tokio::select! {
+            a = api::wake_vm(&access, &vm_id, &api_root) => a,
+            () = state.wait_shutdown() => return,
+        };
+        let verdict = lock(&end.0).record(&owner, &vm_id, answer, Instant::now());
+        // Nothing here names a token, a VM or an account.
+        match verdict {
+            Some(Verdict::Limited(wait)) => log::warn!(
+                "the Muse API limited VM wakes; the next in {} s or later",
+                wait.as_secs()
+            ),
+            Some(Verdict::Missing { first: true }) => log::warn!(
+                "the Muse API has no wake for this device's Muse (HTTP 404); opening the Muse app wakes it"
+            ),
+            Some(Verdict::Refused {
+                status,
+                first: true,
+            }) => log::warn!(
+                "the Muse API didn't let this device wake its Muse (HTTP {status}); opening the Muse app wakes it"
+            ),
+            Some(Verdict::Answered(Some(status))) => {
+                log::info!("asked the Muse API to wake the VM: HTTP {status}");
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Whether the pairing stored now holds exactly these tokens. The optional wake is skipped
+/// when it is unreadable, missing, replaced, or rotated (also when the rotation is not
+/// saved yet, so the stored tokens are the older ones): the account name cannot prove it.
+/// Compared in memory; nothing here is logged.
+fn stored_tokens_match(profile: &Profile, access: &Secret, refresh: &Secret) -> bool {
+    match profile.pairing() {
+        Ok(Some(p)) => {
+            p.access_token.expose() == access.expose()
+                && p.refresh_token.expose() == refresh.expose()
+        }
+        _ => false,
     }
 }
 
@@ -515,6 +647,27 @@ mod tests {
     }
 
     #[test]
+    fn lookup_failures_show_fixed_text_never_the_raw_error() {
+        use muse_link::ApiError;
+        let dns = lookup_failure_text(&ApiError::Transport(
+            "error sending request for url (https://api.muse.ai/x?t=SECRET): failed to lookup address information: Name or service not known".into(),
+        ));
+        assert!(dns
+            .to_ascii_lowercase()
+            .contains("temporary failure in name resolution"));
+        assert!(!dns.contains("SECRET") && !dns.contains("muse.ai"));
+        for e in [
+            ApiError::Transport("connection refused SECRET".into()),
+            ApiError::Http(503),
+            ApiError::BadResponse,
+            ApiError::Request("SECRET".into()),
+        ] {
+            let t = lookup_failure_text(&e);
+            assert_eq!(t, "Could not reach Muse");
+        }
+    }
+
+    #[test]
     fn backoff_grows_then_caps_and_resets() {
         let mut b = Backoff::default();
         assert_eq!(b.next_delay(), 2.0);
@@ -630,6 +783,48 @@ mod tests {
         std::fs::write(work.dir().join("pairing.json"), b"{not json").unwrap();
         let now = current_pairing(&work, &mut unsaved).unwrap();
         assert_eq!(now.refresh_token.expose(), "r1");
+    }
+
+    #[test]
+    fn the_wake_guard_needs_the_stored_tokens_to_be_the_ones_it_was_given() {
+        use goblin_store::{Layout, ProfileStore};
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::open(Layout::new(dir.path().join("data"))).unwrap();
+        let profile = store.create("work").unwrap();
+        let mk = |a: &str, r: &str, user: Option<&str>| {
+            let mut p = Pairing::new(Secret::new(a), Secret::new(r), 0);
+            p.username = user.map(str::to_owned);
+            p
+        };
+        let ours = mk("a1", "r1", Some("alice"));
+        let (a, r) = (ours.access_token.clone(), ours.refresh_token.clone());
+        // Missing.
+        assert!(!stored_tokens_match(&profile, &a, &r));
+        // Same tokens: go, with or without a name.
+        profile.save_pairing(&ours).unwrap();
+        assert!(stored_tokens_match(&profile, &a, &r));
+        profile.save_pairing(&mk("a1", "r1", None)).unwrap();
+        assert!(stored_tokens_match(&profile, &a, &r));
+        // Replaced credentials, whatever the name (same, or none).
+        for user in [Some("alice"), None] {
+            profile.save_pairing(&mk("a2", "r2", user)).unwrap();
+            assert!(!stored_tokens_match(&profile, &a, &r), "{user:?}");
+        }
+        // Either token alone changed (a rotation, or one saved late).
+        profile
+            .save_pairing(&mk("a1", "r2", Some("alice")))
+            .unwrap();
+        assert!(!stored_tokens_match(&profile, &a, &r));
+        profile
+            .save_pairing(&mk("a2", "r1", Some("alice")))
+            .unwrap();
+        assert!(!stored_tokens_match(&profile, &a, &r));
+        // Unreadable.
+        std::fs::write(profile.dir().join("pairing.json"), b"{not json").unwrap();
+        assert!(!stored_tokens_match(&profile, &a, &r));
+        // Unpaired.
+        profile.delete_pairing().unwrap();
+        assert!(!stored_tokens_match(&profile, &a, &r));
     }
 
     #[test]
