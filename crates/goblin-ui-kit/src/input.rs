@@ -53,6 +53,11 @@ impl Button {
         )
     }
 
+    /// Whether holding the button sends repeats.
+    fn repeats(self) -> bool {
+        self.is_dpad() || matches!(self, Button::L2 | Button::R2 | Button::X)
+    }
+
     /// Short label for diagnostics.
     pub fn name(self) -> &'static str {
         match self {
@@ -154,6 +159,9 @@ pub struct InputState {
 
 /// How long the D-pad is held before its repeat doubles in speed.
 const ACCELERATE_AFTER_MS: u64 = 1500;
+/// How long X is held before its repeat doubles in speed, and doubles again.
+const ERASE_FASTER_MS: u64 = 1000;
+const ERASE_FASTEST_MS: u64 = 2200;
 
 struct HeldButton {
     button: Button,
@@ -207,8 +215,9 @@ impl InputState {
                     phase: Phase::Hold,
                 });
             }
-            // The D-pad and the page triggers repeat while held.
-            if h.button.is_dpad() || matches!(h.button, Button::L2 | Button::R2) {
+            // The D-pad, the page triggers and X repeat while held. (X repeats only deletes
+            // on a keyboard: the app ignores its repeats anywhere else.)
+            if h.button.repeats() {
                 // At most one repeat per call: after a slow frame the steps that came due
                 // meanwhile are dropped, not delivered in a burst (which moved several rows
                 // at once and overshot).
@@ -223,7 +232,13 @@ impl InputState {
                     let held_ms = now_ms.saturating_sub(h.down_at);
                     let fast = h.button.is_dpad() && held_ms >= ACCELERATE_AFTER_MS;
                     let interval = self.timing.repeat_interval as u64;
-                    let interval = if fast {
+                    let interval = if h.button == Button::X {
+                        // Deleting starts gently, so one slip costs one letter, then gets
+                        // faster the longer X stays down.
+                        let stage = (held_ms >= ERASE_FASTER_MS) as u32
+                            + (held_ms >= ERASE_FASTEST_MS) as u32;
+                        ((interval * 4 / 3) >> stage).max(1)
+                    } else if fast {
                         (interval / 2).max(1)
                     } else {
                         interval
@@ -242,8 +257,7 @@ impl InputState {
             .filter_map(|h| {
                 let hold =
                     (!h.hold_fired).then_some(h.down_at.saturating_add(self.timing.hold as u64));
-                let repeat = (h.button.is_dpad() || matches!(h.button, Button::L2 | Button::R2))
-                    .then_some(h.next_repeat);
+                let repeat = h.button.repeats().then_some(h.next_repeat);
                 hold.into_iter().chain(repeat).min()
             })
             .min()
@@ -425,6 +439,33 @@ mod tests {
             "about twice as many: {early} then {late}"
         );
         assert_eq!(count(2000, 2900, Button::R2), count(400, 1300, Button::R2));
+    }
+
+    #[test]
+    fn x_repeats_faster_the_longer_it_is_held_and_stops_on_release() {
+        let mut s = InputState::new(Timing::default());
+        s.press(Button::X, 0);
+        let mut counts = Vec::new();
+        let mut out = Vec::new();
+        let mut now = 0;
+        for window in [(0, 1000), (1000, 2200), (2200, 3400)] {
+            out.clear();
+            while now < window.1 {
+                now += 5;
+                s.tick(now, &mut out);
+            }
+            counts.push(out.iter().filter(|e| e.phase == Phase::Repeat).count());
+        }
+        assert!(counts[0] > 0, "{counts:?}");
+        assert!(counts[1] * 1000 / 1200 > counts[0], "{counts:?}");
+        assert!(
+            counts[2] * 1000 / 1200 > counts[1] * 1000 / 1200,
+            "{counts:?}"
+        );
+        assert!(s.release(Button::X, now).is_some());
+        out.clear();
+        s.tick(now + 5000, &mut out);
+        assert!(out.is_empty(), "nothing repeats after the release");
     }
 
     #[test]
