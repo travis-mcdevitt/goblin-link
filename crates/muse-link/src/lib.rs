@@ -28,7 +28,9 @@ pub mod turn;
 #[cfg(feature = "testsupport")]
 pub mod testsupport;
 
-pub use api::{api_root, fetch_vms, refresh_device_token, user_agent, Tokens, Vm};
+pub use api::{
+    api_root, fetch_vms, refresh_device_token, user_agent, wake_vm, Tokens, Vm, WakeAnswer,
+};
 pub use error::{ApiError, LinkError, LinkResult};
 pub use muse_proto::Header;
 pub use session::{

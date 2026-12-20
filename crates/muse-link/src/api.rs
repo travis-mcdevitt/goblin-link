@@ -32,7 +32,9 @@ use crate::tls;
 pub const API_BASE: &str = "https://api.muse.ai";
 const FETCH_PATH: &str = "/fetch_vms";
 const REFRESH_PATH: &str = "/device_token/refresh";
+const WAKE_PATH: &str = "/vm/wake";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const WAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The URL that API paths are appended to: `api_url_v2`, or the Muse API.
 pub fn api_root(api_url_v2: &str) -> String {
@@ -304,6 +306,129 @@ pub async fn refresh_device_token(
     parse_tokens(&resp.body)
 }
 
+/// What a VM wake heard back: the HTTP status (`None`: no response) and, on a 429 or a 503,
+/// its `Retry-After`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeAnswer {
+    /// The HTTP status, or `None` when no response arrived.
+    pub status: Option<u16>,
+    /// `Retry-After` (delta-seconds, capped at a day), kept only for a 429 or a 503.
+    pub retry_after: Option<Duration>,
+}
+
+/// The longest `Retry-After` taken.
+const RETRY_AFTER_MAX_S: u64 = 86_400;
+
+/// A `Retry-After` in delta-seconds. The HTTP-date form, or anything else, is no hint.
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    let value = value?.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Digits only, so a parse failure is an overflow: that is "very long".
+    let secs = value.parse::<u64>().unwrap_or(RETRY_AFTER_MAX_S);
+    Some(Duration::from_secs(secs.min(RETRY_AFTER_MAX_S)))
+}
+
+/// The id a session names for this VM: its `vm_id`, else the first host label of its URL
+/// (`wss://<id>.<domain>/`, letters, digits and dashes only). A VM's name is never an id.
+/// `None`: nothing to wake it by.
+pub fn wake_vm_id(vm: &Vm) -> Option<String> {
+    if !vm.vm_id.is_empty() {
+        return Some(vm.vm_id.clone());
+    }
+    let host = vm.vm_url.split_once("://")?.1;
+    let (label, _) = host.split_once('.')?;
+    let label_ok = !label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    label_ok.then(|| label.to_owned())
+}
+
+/// A random number in `[0, 1)` for spreading out waits, so devices that lost their VMs together
+/// do not all ask in step.
+pub fn wake_jitter() -> f64 {
+    use rand_core::{OsRng, RngCore};
+    f64::from(OsRng.next_u32()) / (f64::from(u32::MAX) + 1.0)
+}
+
+/// Asks the Muse API to start a suspended VM, as the Muse app does before it connects.
+///
+/// Never fails: `status` is `None` when no response arrived (200 also answers for a VM that is
+/// already up). No answer says anything about the device token; only [`fetch_vms`] decides that.
+/// The token goes to `root` only, and into no log line.
+pub async fn wake_vm(access_token: &str, vm_id: &str, root: &str) -> WakeAnswer {
+    let none = WakeAnswer {
+        status: None,
+        retry_after: None,
+    };
+    let Ok(endpoint) = parse_root(root) else {
+        return none;
+    };
+    let path = format!("{}{}", endpoint.base_path, WAKE_PATH);
+    let sent = tokio::time::timeout(WAKE_TIMEOUT, async {
+        let mut stream = connect_tls(&endpoint).await?;
+        wake_over(&mut stream, &endpoint.host, &path, access_token, vm_id).await
+    })
+    .await;
+    match sent {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(e)) => {
+            log::warn!("VM wake failed: {e}");
+            none
+        }
+        Err(_) => {
+            log::warn!("VM wake failed: request timed out");
+            none
+        }
+    }
+}
+
+async fn wake_over<S>(
+    stream: &mut S,
+    host: &str,
+    path: &str,
+    access_token: &str,
+    vm_id: &str,
+) -> Result<WakeAnswer, ApiError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let body = serde_json::to_vec(&serde_json::json!({ "vm_id": vm_id }))
+        .map_err(|_| ApiError::BadResponse)?;
+    let auth = format!("Bearer {access_token}");
+    let ua = user_agent();
+    let headers = [
+        HttpHeader {
+            name: "Authorization",
+            value: &auth,
+        },
+        HttpHeader {
+            name: "X-API-Version",
+            value: "1.0.0",
+        },
+        HttpHeader {
+            name: "Content-Type",
+            value: "application/json",
+        },
+        HttpHeader {
+            name: "User-Agent",
+            value: &ua,
+        },
+    ];
+    let resp = http::request(stream, host, "POST", path, &headers, &body).await?;
+    let hinted = matches!(resp.status, 429 | 503);
+    Ok(WakeAnswer {
+        status: Some(resp.status),
+        retry_after: if hinted {
+            parse_retry_after(resp.retry_after.as_deref())
+        } else {
+            None
+        },
+    })
+}
+
 fn parse_tokens(body: &[u8]) -> Result<Tokens, ApiError> {
     let mut data: Value = serde_json::from_slice(body).map_err(|_| ApiError::BadResponse)?;
     if let Some(payload) = data.get("payload").filter(|p| p.is_object()).cloned() {
@@ -381,6 +506,114 @@ mod tests {
     fn user_agent_has_marker() {
         assert!(user_agent().contains("goblin-link-rs/"));
         assert!(user_agent().starts_with("musegadget/"));
+    }
+
+    async fn wake_exchange(reply: &'static [u8]) -> (WakeAnswer, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let peer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 1024];
+            // The request ends with its JSON body; read until it is complete.
+            while !got.ends_with(b"}") {
+                let n = server.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "request ended early");
+                got.extend_from_slice(&chunk[..n]);
+            }
+            server.write_all(reply).await.unwrap();
+            server.shutdown().await.unwrap();
+            String::from_utf8(got).unwrap()
+        });
+        let answer = wake_over(&mut client, "api.test", "/vm/wake", "tok-synthetic", "vm-1")
+            .await
+            .unwrap();
+        (answer, peer.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn wake_posts_the_vm_id_with_the_bearer() {
+        let (answer, req) = wake_exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+        assert_eq!(answer.status, Some(200));
+        assert_eq!(answer.retry_after, None);
+        assert!(req.starts_with("POST /vm/wake HTTP/1.1\r\n"), "{req}");
+        assert!(req.contains("Authorization: Bearer tok-synthetic\r\n"));
+        assert!(req.contains("Content-Type: application/json\r\n"));
+        assert!(req.ends_with(r#"{"vm_id":"vm-1"}"#));
+    }
+
+    #[tokio::test]
+    async fn wake_keeps_retry_after_only_on_429_and_503() {
+        let (a, _) =
+            wake_exchange(b"HTTP/1.1 429 Slow\r\nRetry-After: 90\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        assert_eq!(a.status, Some(429));
+        assert_eq!(a.retry_after, Some(Duration::from_secs(90)));
+        let (a, _) =
+            wake_exchange(b"HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        assert_eq!(a.retry_after, Some(Duration::from_secs(7)));
+        let (a, _) =
+            wake_exchange(b"HTTP/1.1 404 No\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n").await;
+        assert_eq!((a.status, a.retry_after), (Some(404), None));
+    }
+
+    #[test]
+    fn retry_after_takes_seconds_and_caps_them() {
+        assert_eq!(
+            parse_retry_after(Some(" 30 ")),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after(Some("999999999999999999999999")),
+            Some(Duration::from_secs(RETRY_AFTER_MAX_S))
+        );
+        assert_eq!(
+            parse_retry_after(Some("172800")),
+            Some(Duration::from_secs(RETRY_AFTER_MAX_S))
+        );
+        for bad in [
+            "",
+            "-5",
+            "+5",
+            "1.5",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            "soon",
+        ] {
+            assert_eq!(parse_retry_after(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(parse_retry_after(None), None);
+    }
+
+    #[test]
+    fn wake_id_is_the_vm_id_or_the_host_label_never_the_name() {
+        let vm = |url: &str, id: &str, name: &str| Vm {
+            vm_url: url.into(),
+            vm_auth_token: "t".into(),
+            vm_name: name.into(),
+            vm_id: id.into(),
+            is_default: false,
+        };
+        assert_eq!(
+            wake_vm_id(&vm("wss://x.example/", "id-9", "n")).as_deref(),
+            Some("id-9")
+        );
+        assert_eq!(
+            wake_vm_id(&vm("wss://abc-123.vm.example/ws", "", "n")).as_deref(),
+            Some("abc-123")
+        );
+        assert_eq!(wake_vm_id(&vm("wss://localhost/", "", "name")), None);
+        assert_eq!(wake_vm_id(&vm("wss://a_b.example/", "", "name")), None);
+        assert_eq!(wake_vm_id(&vm("no-scheme.example", "", "name")), None);
+        assert_eq!(wake_vm_id(&vm("wss://.example/", "", "name")), None);
+    }
+
+    #[test]
+    fn wake_jitter_stays_below_one() {
+        for _ in 0..100 {
+            let j = wake_jitter();
+            assert!((0.0..1.0).contains(&j));
+        }
     }
 
     #[test]
