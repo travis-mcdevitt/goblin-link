@@ -1095,6 +1095,9 @@ impl LiveProvider {
                 self.device.link = map_link(l.state);
                 if let Some(e) = l.error {
                     self.device.last_error = e;
+                } else if l.state == goblin_ipc::types::LinkState::Online {
+                    // Reconnected: an old lookup failure must not outlive the outage.
+                    self.device.last_error.clear();
                 }
                 // The agent name and VM can change with the link; refresh the full status.
                 self.send(DaemonStatusParams {}, Pending::Status);
@@ -1279,6 +1282,8 @@ impl LiveProvider {
                     self.request_history();
                 }
                 self.device.link = LinkState::Reconnecting;
+                // The old profile's failure is not this one's.
+                self.device.last_error.clear();
             }
             Event::BuildsChanged(list) => {
                 self.builds = list.items;
@@ -2249,6 +2254,38 @@ pub fn health_captions(v: &serde_json::Value) -> (String, String) {
 mod tests {
     use super::*;
     use crate::data::NoteEnd;
+
+    #[test]
+    fn dns_warning_ends_on_online_and_on_profile_change() {
+        use goblin_ipc::types::{LinkState as Ipc, LinkStateEvent, ProfileChangedEvent};
+        let link = |state, error: Option<&str>| {
+            Event::LinkState(LinkStateEvent {
+                state,
+                since: 0,
+                error: error.map(Into::into),
+            })
+        };
+        let mut p = LiveProvider::new("/nonexistent");
+        p.on_event(link(
+            Ipc::Reconnecting,
+            Some("Name lookup failed: temporary failure in name resolution"),
+        ));
+        assert_eq!(p.status().link, LinkState::Reconnecting);
+        assert!(p.status().last_error.contains("name resolution"));
+        p.on_event(link(Ipc::Online, None));
+        assert_eq!(p.status().link, LinkState::Connected);
+        assert_eq!(p.status().last_error, "");
+
+        p.profile = "one".into();
+        p.on_event(link(
+            Ipc::Reconnecting,
+            Some("temporary failure in name resolution"),
+        ));
+        p.on_event(Event::ProfileChanged(ProfileChangedEvent {
+            profile: "two".into(),
+        }));
+        assert_eq!(p.status().last_error, "");
+    }
 
     #[test]
     fn native_choices_belong_to_the_latest_assistant_and_clear_on_reply() {

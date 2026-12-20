@@ -582,10 +582,15 @@ pub fn chat(
     let link = data.status().link;
     if link != LinkState::Connected {
         let hermes = data.agent_kind() == Some(crate::data::AgentKind::Hermes);
+        let dns = link == LinkState::Reconnecting && is_dns_failure(&data.status().last_error);
         let (title, hint) = match (link, hermes) {
             (LinkState::NotPaired, _) => ("Not paired", "Menu: Settings → Profiles"),
-            (LinkState::Reconnecting, false) => ("Reconnecting to Muse…", ""),
-            (LinkState::Reconnecting, true) => ("Reconnecting to Hermes…", ""),
+            (LinkState::Reconnecting, false) => {
+                ("Reconnecting to Muse…", if dns { DNS_HINT } else { "" })
+            }
+            (LinkState::Reconnecting, true) => {
+                ("Reconnecting to Hermes…", if dns { DNS_HINT } else { "" })
+            }
             (_, false) => ("Can't reach Muse", "Menu: Settings → Device"),
             (_, true) => ("Can't reach Hermes", "Menu: Settings → Device"),
         };
@@ -1325,6 +1330,32 @@ pub fn settings(
     y += pad;
     end(p, clip);
     (y + scroll - body.y).max(body.h)
+}
+
+const DNS_HINT: &str = "Check your connection — retrying";
+
+/// True when the daemon's last error is a failed host-name lookup, not an HTTP or auth refusal.
+fn is_dns_failure(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("failed to lookup address information")
+        || e.contains("name or service not known")
+        || e.contains("temporary failure in name resolution")
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::is_dns_failure;
+
+    #[test]
+    fn only_lookup_failures_count() {
+        assert!(is_dns_failure(
+            "device API transport failure: failed to lookup address information: Name or service not known"
+        ));
+        assert!(is_dns_failure("Temporary failure in name resolution"));
+        assert!(!is_dns_failure(""));
+        assert!(!is_dns_failure("device API returned HTTP 401"));
+        assert!(!is_dns_failure("connection refused"));
+    }
 }
 
 #[cfg(test)]
