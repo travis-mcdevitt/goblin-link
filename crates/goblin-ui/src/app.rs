@@ -2115,13 +2115,15 @@ impl App {
             self.send_composer(ui);
             return;
         }
+        let had_text = !self.composer.is_empty();
         type_key(&mut self.kb, &mut self.composer, ev);
-        // Only a deliberate tap on X that empties the field lets go of the reply it was
-        // for; a hold, a clear and a recorded note never do.
-        if ev.just_pressed(Button::X)
+        // The last deletion or a confirmed clear ends a text-only reply. A recording
+        // still needs its original recipient, even while the field is empty.
+        if had_text
             && self.renaming.is_none()
             && self.composer.is_empty()
             && self.messages.audio.is_none()
+            && !self.messages.attaching
         {
             self.clear_reply();
             self.upgrade_draft = None;
