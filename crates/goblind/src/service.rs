@@ -210,6 +210,22 @@ async fn serve_session(
     outcome
 }
 
+/// Fixed text for a failed VM lookup. The error itself stays in the log: it can carry
+/// API detail that must not reach the screen. The DNS wording is what the app looks for.
+fn lookup_failure_text(e: &muse_link::error::ApiError) -> &'static str {
+    let dns = matches!(e, muse_link::error::ApiError::Transport(m) if {
+        let m = m.to_ascii_lowercase();
+        m.contains("failed to lookup address information")
+            || m.contains("name or service not known")
+            || m.contains("temporary failure in name resolution")
+    });
+    if dns {
+        "Name lookup failed: temporary failure in name resolution"
+    } else {
+        "Could not reach Muse"
+    }
+}
+
 /// The production reconnect loop. Fetches VMs with the device token and keeps a
 /// session to the default VM, rotating tokens and backing off on failure.
 ///
@@ -288,6 +304,10 @@ pub async fn run(state: Arc<DaemonState>) {
             Err(e) => {
                 let d = backoff.next_delay();
                 log::info!("VM lookup failed ({e}); retrying in {d:.0}s");
+                state.set_link_state(
+                    LinkState::Reconnecting,
+                    Some(lookup_failure_text(&e).into()),
+                );
                 sleep_or_stop(&state, d).await;
                 continue;
             }
@@ -624,6 +644,27 @@ mod tests {
         pairing.api_url_v2 = None;
         pairing.noise_host = Some("evil.example".into());
         assert_eq!(servers(&pairing), muse);
+    }
+
+    #[test]
+    fn lookup_failures_show_fixed_text_never_the_raw_error() {
+        use muse_link::ApiError;
+        let dns = lookup_failure_text(&ApiError::Transport(
+            "error sending request for url (https://api.muse.ai/x?t=SECRET): failed to lookup address information: Name or service not known".into(),
+        ));
+        assert!(dns
+            .to_ascii_lowercase()
+            .contains("temporary failure in name resolution"));
+        assert!(!dns.contains("SECRET") && !dns.contains("muse.ai"));
+        for e in [
+            ApiError::Transport("connection refused SECRET".into()),
+            ApiError::Http(503),
+            ApiError::BadResponse,
+            ApiError::Request("SECRET".into()),
+        ] {
+            let t = lookup_failure_text(&e);
+            assert_eq!(t, "Could not reach Muse");
+        }
     }
 
     #[test]
