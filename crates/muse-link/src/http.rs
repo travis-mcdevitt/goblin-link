@@ -29,6 +29,8 @@ pub struct HttpResponse {
     pub status: u16,
     /// Response body.
     pub body: Vec<u8>,
+    /// The raw `Retry-After` header, if the response had one.
+    pub retry_after: Option<String>,
 }
 
 fn header_value_ok(value: &str) -> bool {
@@ -123,6 +125,7 @@ where
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut retry_after = None;
     for line in lines {
         if line.is_empty() {
             break;
@@ -134,6 +137,8 @@ where
         let value = value.trim();
         if name == "content-length" {
             content_length = value.parse::<usize>().ok();
+        } else if name == "retry-after" {
+            retry_after = Some(value.to_owned());
         } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
             chunked = true;
         }
@@ -151,7 +156,11 @@ where
         read_until_close(stream, rest).await?
     };
 
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse {
+        status,
+        body,
+        retry_after,
+    })
 }
 
 fn parse_status_line(line: &str) -> Option<u16> {
@@ -312,6 +321,17 @@ mod tests {
         let resp = request(&mut s, "x", "GET", "/", &[], b"").await.unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn keeps_the_retry_after_header() {
+        let addr =
+            serve_once(b"HTTP/1.1 429 Too Many\r\nretry-after: 120\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let resp = request(&mut s, "x", "POST", "/", &[], b"").await.unwrap();
+        assert_eq!(resp.status, 429);
+        assert_eq!(resp.retry_after.as_deref(), Some("120"));
     }
 
     #[tokio::test]
