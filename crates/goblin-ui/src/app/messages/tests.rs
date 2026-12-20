@@ -34,6 +34,47 @@ fn press(app: &mut App, ui: &mut Ui, key: Button) {
     );
 }
 
+#[test]
+fn emptying_a_quote_releases_the_reply_unless_audio_is_attached() {
+    for (method, audio) in [
+        ("tap", false),
+        ("hold", false),
+        ("clear", false),
+        ("clear", true),
+    ] {
+        let (mut app, mut ui) = chat(vec![]);
+        app.messages.draft = Recipient::current(&*app.data);
+        assert!(app.messages.has_draft());
+        app.messages.audio = audio.then(|| "take".into());
+        app.keyboard_open = true;
+        app.composer = if method == "tap" {
+            "x".into()
+        } else {
+            quote(&"é😀".repeat(160))
+        };
+        if method == "clear" {
+            for key in [Button::Select, Button::L2, Button::L2] {
+                press(&mut app, &mut ui, key);
+            }
+        } else {
+            let count = app.composer.chars().count();
+            press(&mut app, &mut ui, Button::X);
+            for _ in 1..count {
+                app.handle(
+                    InputEvent {
+                        button: Button::X,
+                        phase: Phase::Repeat,
+                    },
+                    &mut ui,
+                );
+            }
+        }
+        assert!(app.composer.is_empty());
+        assert_eq!(app.messages.has_draft(), audio, "{method}");
+        assert_eq!(app.messages.audio.is_some(), audio);
+    }
+}
+
 fn frame(app: &mut App, ui: &mut Ui, now: u64) {
     app.tick(ui, now);
     app.render(&mut Canvas::new(640, 480), ui, now);

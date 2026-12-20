@@ -230,6 +230,8 @@ pub struct App {
     messages: messages::Browser,
     /// Whether the on-screen keyboard is open.
     keyboard_open: bool,
+    /// X went down on a keyboard and is still down, so its repeats delete.
+    x_erasing: bool,
     /// Renaming a side chat: its id, and the message draft set aside while the keyboard
     /// holds the title.
     renaming: Option<(RenameTarget, String)>,
@@ -405,6 +407,7 @@ impl App {
             composer: String::new(),
             messages: messages::Browser::default(),
             keyboard_open: false,
+            x_erasing: false,
             renaming: None,
             kb: KeyboardState::default(),
             overlay: Overlay::None,
@@ -1119,6 +1122,23 @@ impl App {
     /// Handles one input event.
     pub fn handle(&mut self, ev: InputEvent, ui: &mut Ui) {
         self.mark_dirty();
+        // X repeats only to delete, and only for a press that began on a keyboard: the press
+        // that opens one, or a hold that outlives it, deletes nothing, and nowhere else does
+        // X repeat. A release always ends it, wherever the screen has gone meanwhile.
+        if ev.button == Button::X {
+            let typing = self.typing_text();
+            match ev.phase {
+                Phase::Press => self.x_erasing = typing,
+                Phase::Release { .. } => self.x_erasing = false,
+                Phase::Repeat => {
+                    self.x_erasing &= typing;
+                    if !self.x_erasing {
+                        return;
+                    }
+                }
+                Phase::Hold => {}
+            }
+        }
         // A release belongs to the press that opened the microphone, even if the screen
         // or an overlay changed while the button was down.
         if let Some(button) = self.talk_button {
@@ -1933,6 +1953,7 @@ impl App {
                             let draft = std::mem::replace(&mut self.composer, title);
                             self.renaming = Some((RenameTarget::Chat(id), draft));
                             self.keyboard_open = true;
+                            self.kb = KeyboardState::default();
                             self.mark_dirty();
                         }
                     }
@@ -2037,13 +2058,24 @@ impl App {
     /// · B close (the draft is kept).
     fn handle_keyboard(&mut self, ev: InputEvent, ui: &mut Ui) {
         if ev.just_pressed(Button::B) {
+            // Out of the cursor, or out of a clear asked for, before out of the keyboard.
+            if self.kb.leave_mode() {
+                return;
+            }
             self.keyboard_open = false;
+            self.x_erasing = false;
             if let Some((_, draft)) = self.renaming.take() {
                 self.composer = draft; // renaming cancelled: the message draft comes back
             }
             return;
         }
         if ev.just_pressed(Button::Start) {
+            self.x_erasing = false;
+            // A clear asked for is called off; it never also sends or saves.
+            if self.kb.clear_armed {
+                self.kb.clear_armed = false;
+                return;
+            }
             if let Some((target, draft)) = self.renaming.clone() {
                 let renamed = match &target {
                     RenameTarget::Chat(id) => {
@@ -2068,6 +2100,7 @@ impl App {
                         self.renaming = None;
                         self.composer = draft;
                         self.keyboard_open = false;
+                        self.kb.leave_mode();
                         if matches!(target, RenameTarget::Profile(_)) {
                             // Back to the profiles, where the new name shows.
                             self.push(Screen::Settings);
@@ -2078,14 +2111,61 @@ impl App {
                 return;
             }
             self.keyboard_open = false;
+            self.kb.leave_mode();
             self.send_composer(ui);
             return;
         }
+        let had_text = !self.composer.is_empty();
         type_key(&mut self.kb, &mut self.composer, ev);
-        if self.renaming.is_none() && self.composer.is_empty() {
+        // The last deletion or a confirmed clear ends a text-only reply. A recording
+        // still needs its original recipient, even while the field is empty.
+        if had_text
+            && self.renaming.is_none()
+            && self.composer.is_empty()
+            && self.messages.audio.is_none()
+            && !self.messages.attaching
+        {
             self.clear_reply();
             self.upgrade_draft = None;
         }
+    }
+
+    /// Whether the buttons are typing into a text: the keyboard under the chat, or the
+    /// search of the command sheet.
+    fn typing_text(&self) -> bool {
+        match self.overlay {
+            Overlay::None => self.keyboard_open,
+            Overlay::Commands => self.sheet.typing,
+            _ => false,
+        }
+    }
+
+    /// The buttons while the keyboard is up, by the mode it is in.
+    fn keyboard_hints(&self, send: &'static str) -> Hints {
+        if self.kb.clear_armed {
+            return Hints::new()
+                .add(Button::L2, "Clear field")
+                .add(Button::B, "Keep");
+        }
+        if self.kb.editing {
+            return Hints::new()
+                .add(Button::Left, "Move")
+                .add(Button::X, "Delete")
+                .add(Button::A, "Keys")
+                .add(Button::L2, "Clear")
+                .add(Button::Start, send);
+        }
+        // Advertise cursor movement next to the field, before the hint bar runs out of room.
+        let hints = Hints::new().add(Button::A, "Type").add(Button::X, "Delete");
+        let hints = if self.kb.row == 0 {
+            hints.add(Button::Select, "Cursor")
+        } else {
+            hints
+                .add(Button::Y, "Space")
+                .add(Button::L1, "Shift")
+                .add(Button::R1, "Symbols")
+        };
+        hints.add(Button::Start, send).add(Button::B, "Close")
     }
 
     /// Opens the command sheet. While a reply is under way, stopping it is what is most
@@ -2139,8 +2219,14 @@ impl App {
     fn handle_commands(&mut self, ev: InputEvent, ui: &mut Ui) {
         self.mark_dirty();
         if self.sheet.typing {
-            if ev.just_pressed(Button::B) || ev.just_pressed(Button::Start) {
+            let leave = ev.just_pressed(Button::B) || ev.just_pressed(Button::Start);
+            if leave && (self.kb.clear_armed || (self.kb.editing && ev.just_pressed(Button::B))) {
+                // Out of the cursor, or out of a clear asked for, before out of the search.
+                self.kb.leave_mode();
+            } else if leave {
                 self.sheet.typing = false;
+                self.x_erasing = false;
+                self.kb.leave_mode();
             } else {
                 let before = self.sheet.filter.clone();
                 type_key(&mut self.kb, &mut self.sheet.filter, ev);
@@ -2312,6 +2398,7 @@ impl App {
                         let text = pills[(id - 100) as usize].clone();
                         self.send_text(&text, ui);
                     } else if id == 1 && !self.messages.has_draft() {
+                        self.kb = KeyboardState::default();
                         self.keyboard_open = true;
                     }
                 }
@@ -2451,6 +2538,7 @@ impl App {
                 let draft = std::mem::replace(&mut self.composer, name.clone());
                 self.renaming = Some((RenameTarget::Profile(name.clone()), draft));
                 self.keyboard_open = true;
+                self.kb = KeyboardState::default();
                 self.show_toast(ToastKind::Info, "Rename profile", "");
                 Ok(())
             }
@@ -3808,14 +3896,7 @@ impl App {
                 .add(Button::B, "Close");
         }
         if self.sheet.typing {
-            return Hints::new()
-                .add(Button::A, "Type")
-                .add(Button::X, "Delete")
-                .add(Button::Y, "Space")
-                .add(Button::L1, "Shift")
-                .add(Button::R1, "Symbols")
-                .add(Button::Start, "Done")
-                .add(Button::B, "Close");
+            return self.keyboard_hints("Done");
         }
         let focused = rows.get(self.sheet.focus);
         let a = match focused {
@@ -3850,21 +3931,11 @@ impl App {
 
     fn hints_for(&self, active: Screen) -> Hints {
         if self.keyboard_open {
-            return Hints::new()
-                .add(Button::A, "Type")
-                .add(Button::X, "Delete")
-                .add(Button::Y, "Space")
-                .add(Button::L1, "Shift")
-                .add(Button::R1, "Symbols")
-                .add(
-                    Button::Start,
-                    if self.renaming.is_some() {
-                        "Save name"
-                    } else {
-                        "Send"
-                    },
-                )
-                .add(Button::B, "Close");
+            return self.keyboard_hints(if self.renaming.is_some() {
+                "Save name"
+            } else {
+                "Send"
+            });
         }
         if !matches!(self.overlay, Overlay::None) {
             return match self.overlay {
@@ -4585,12 +4656,28 @@ fn draw_provider(p: &mut Painter, bounds: Rect, profile: &str, focus: u8) {
 
 /// The keys that type into `text`, as on every keyboard here: A the focused key, X deletes,
 /// Y a space, L1 shift, R1 symbols, and the pad moves over the keys.
+///
+/// Select swaps the keys for a cursor in the text: the pad moves it (up to the start, down
+/// to the end), what is typed and deleted lands at it, and A goes back to the keys. In the
+/// cursor L2 asks to clear the field and a second L2 does it; any other press calls it off.
 fn type_key(kb: &mut KeyboardState, text: &mut String, ev: InputEvent) {
     use goblin_ui_kit::widgets::KeyAction;
-    if ev.pressed(Button::X) {
-        text.pop();
+    if kb.clear_armed {
+        if ev.just_pressed(Button::L2) {
+            kb.clear(text);
+        } else if ev.phase == Phase::Press {
+            kb.clear_armed = false;
+        }
+        return;
+    }
+    if ev.just_pressed(Button::Select) {
+        kb.editing = !kb.editing;
+    } else if ev.just_pressed(Button::L2) {
+        kb.clear_armed = kb.editing;
+    } else if ev.pressed(Button::X) {
+        kb.erase(text);
     } else if ev.just_pressed(Button::Y) {
-        text.push(' ');
+        kb.insert(text, ' ');
     } else if ev.just_pressed(Button::L1) {
         kb.toggle_case();
     } else if ev.just_pressed(Button::R1) {
@@ -4599,17 +4686,25 @@ fn type_key(kb: &mut KeyboardState, text: &mut String, ev: InputEvent) {
         .into_iter()
         .find(|d| ev.pressed(*d))
     {
-        kb.navigate(d);
+        if kb.editing {
+            kb.move_cursor(text, d);
+        } else {
+            kb.navigate(d);
+        }
     } else if ev.just_pressed(Button::A) {
+        if kb.editing {
+            kb.editing = false;
+            return;
+        }
         match kb.action() {
             KeyAction::Char(c) => {
-                text.push(c);
+                kb.insert(text, c);
                 // One capital, then back to lower case (as phone keyboards do).
                 if kb.layer == goblin_ui_kit::widgets::KeyboardLayer::Upper {
                     kb.toggle_case();
                 }
             }
-            KeyAction::Space => text.push(' '),
+            KeyAction::Space => kb.insert(text, ' '),
             _ => {}
         }
     }
@@ -5066,6 +5161,144 @@ mod note_input_tests {
             ui,
         );
         app.render(canvas, ui, 1000);
+    }
+
+    fn send(app: &mut App, ui: &mut Ui, button: Button, phase: Phase) {
+        app.handle(InputEvent { button, phase }, ui);
+    }
+
+    /// An app with the keyboard up over `text`.
+    fn typing(text: &str) -> (App, Ui) {
+        let (mut app, _, ui) = app();
+        app.composer = text.into();
+        app.keyboard_open = true;
+        app.kb = KeyboardState::default();
+        (app, ui)
+    }
+
+    #[test]
+    fn x_taps_delete_one_and_a_hold_repeats_until_release() {
+        let (mut app, mut ui) = typing("abcdef");
+        send(&mut app, &mut ui, Button::X, Phase::Press);
+        assert_eq!(app.composer, "abcde");
+        send(&mut app, &mut ui, Button::X, Phase::Hold);
+        assert_eq!(app.composer, "abcde", "the hold alone deletes nothing");
+        for _ in 0..2 {
+            send(&mut app, &mut ui, Button::X, Phase::Repeat);
+        }
+        assert_eq!(app.composer, "abc");
+        send(
+            &mut app,
+            &mut ui,
+            Button::X,
+            Phase::Release { was_hold: true },
+        );
+        send(&mut app, &mut ui, Button::X, Phase::Repeat);
+        assert_eq!(
+            app.composer, "abc",
+            "a late repeat after the release is ignored"
+        );
+    }
+
+    #[test]
+    fn erasing_a_reply_keeps_its_recording() {
+        let (mut app, mut ui) = typing("ab");
+        app.messages.audio = Some("take".into());
+        send(&mut app, &mut ui, Button::X, Phase::Press);
+        send(&mut app, &mut ui, Button::X, Phase::Repeat);
+        assert!(app.composer.is_empty());
+        assert_eq!(app.messages.audio.as_deref(), Some("take"));
+        assert!(app.keyboard_open);
+    }
+
+    #[test]
+    fn leaving_the_keyboard_mid_hold_stops_the_deleting() {
+        let (mut app, mut ui) = typing("abcdef");
+        send(&mut app, &mut ui, Button::X, Phase::Press);
+        send(&mut app, &mut ui, Button::B, Phase::Press);
+        assert!(!app.keyboard_open);
+        send(&mut app, &mut ui, Button::X, Phase::Repeat);
+        assert_eq!(app.composer, "abcde");
+        // Opened again while X is still down: that press did not begin there.
+        app.keyboard_open = true;
+        send(&mut app, &mut ui, Button::X, Phase::Repeat);
+        assert_eq!(app.composer, "abcde");
+    }
+
+    #[test]
+    fn x_repeats_nowhere_but_on_a_keyboard() {
+        let (mut app, _, mut ui) = app();
+        app.composer = "abc".into();
+        // The press that may open the keyboard, held on: it deletes nothing.
+        send(&mut app, &mut ui, Button::X, Phase::Press);
+        for _ in 0..3 {
+            send(&mut app, &mut ui, Button::X, Phase::Repeat);
+        }
+        assert_eq!(app.composer, "abc");
+    }
+
+    #[test]
+    fn the_cursor_edits_in_the_middle_and_returns_to_the_keys() {
+        let (mut app, mut ui) = typing("a😀cd");
+        send(&mut app, &mut ui, Button::Select, Phase::Press);
+        assert!(app.kb.editing);
+        for _ in 0..2 {
+            send(&mut app, &mut ui, Button::Left, Phase::Press);
+        }
+        send(&mut app, &mut ui, Button::X, Phase::Press);
+        assert_eq!(app.composer, "acd");
+        send(&mut app, &mut ui, Button::A, Phase::Press);
+        assert!(!app.kb.editing, "A goes back to the keys");
+        assert_eq!(app.composer, "acd");
+        send(&mut app, &mut ui, Button::A, Phase::Press);
+        assert_eq!(app.composer, "aqcd", "typing lands at the cursor");
+        send(&mut app, &mut ui, Button::Select, Phase::Press);
+        send(&mut app, &mut ui, Button::B, Phase::Press);
+        assert!(
+            app.keyboard_open && !app.kb.editing,
+            "B leaves the cursor first"
+        );
+    }
+
+    #[test]
+    fn clearing_the_field_takes_two_deliberate_presses() {
+        let (mut app, mut ui) = typing("hello");
+        send(&mut app, &mut ui, Button::L2, Phase::Press);
+        assert_eq!(app.composer, "hello", "L2 on the keys does nothing");
+        send(&mut app, &mut ui, Button::Select, Phase::Press);
+        send(&mut app, &mut ui, Button::L2, Phase::Press);
+        send(&mut app, &mut ui, Button::L2, Phase::Repeat);
+        assert_eq!(app.composer, "hello", "a held L2 does not confirm");
+        send(&mut app, &mut ui, Button::Y, Phase::Press);
+        assert_eq!(app.composer, "hello", "another button calls it off");
+        send(&mut app, &mut ui, Button::L2, Phase::Press);
+        send(&mut app, &mut ui, Button::Start, Phase::Press);
+        assert!(
+            app.keyboard_open && app.composer == "hello",
+            "Start neither sends nor clears"
+        );
+        send(&mut app, &mut ui, Button::L2, Phase::Press);
+        send(&mut app, &mut ui, Button::L2, Phase::Press);
+        assert!(app.composer.is_empty() && app.keyboard_open);
+    }
+
+    #[test]
+    fn cancelling_a_rename_brings_the_saved_draft_back() {
+        let (mut app, _, mut ui) = app();
+        app.composer = "saved draft".into();
+        let draft = std::mem::replace(&mut app.composer, "Work".into());
+        app.renaming = Some((RenameTarget::Profile("Work".into()), draft));
+        app.keyboard_open = true;
+        app.kb = KeyboardState::default();
+        send(&mut app, &mut ui, Button::Select, Phase::Press);
+        send(&mut app, &mut ui, Button::L2, Phase::Press);
+        send(&mut app, &mut ui, Button::L2, Phase::Press);
+        assert!(app.composer.is_empty());
+        send(&mut app, &mut ui, Button::B, Phase::Press);
+        assert!(app.keyboard_open, "the first B leaves the cursor");
+        send(&mut app, &mut ui, Button::B, Phase::Press);
+        assert!(!app.keyboard_open && app.renaming.is_none());
+        assert_eq!(app.composer, "saved draft");
     }
 
     #[test]
